@@ -1,0 +1,137 @@
+id: fb-live-comments
+title: "Live comments on streams (Facebook Live)"
+difficulty: medium
+tags: ["real-time", "fan-out"]
+names: ["facebook live comments", "live comments", "twitch chat", "youtube live chat", "instagram live"]
+keywords: ["live", "comments", "comment", "stream", "broadcast", "viewers", "real-time", "chat"]
+prompt: "Design live comments for video broadcasts: viewers post comments and everyone watching the same broadcast sees new comments within a couple of seconds, even with millions watching."
+patterns: ["pattern-real-time-updates", "tech-redis", "pattern-scaling-reads"]
+core_entities:
+  - "Live video / broadcast"
+  - "Comment: video, author, text, created_at"
+  - "Viewer connection: which video a viewer is watching"
+requirements:
+  functional:
+    - "Post a comment on a live video."
+    - "See new comments in near real time."
+    - "Load recent comments when joining or scrolling back."
+  non_functional:
+    - "New comments appear for viewers within ~2 s."
+    - "Scale to millions of concurrent viewers on one video."
+    - "Read-dominated: viewers far outnumber commenters."
+    - "Eventual consistency and ordering by time are fine."
+  out_of_scope:
+    - "The video streaming itself, reactions (similar), moderation details (mention filtering)."
+estimates:
+  - { label: "Viewers", value: "~10M concurrent across videos; a huge broadcast ~1M" }
+  - { label: "Comments", value: "~1% comment: a huge video ~1–5k comments/s" }
+  - { label: "Fan-out", value: "5k comments/s × 1M viewers would be 5B deliveries/s, so we must sample or batch" }
+api:
+  - "POST /videos/{id}/comments {text}"
+  - "GET /videos/{id}/comments?before=cursor"
+  - "SSE /videos/{id}/comments/stream"
+data_model:
+  - "comments: video_id (partition), comment_id (time-sortable), author_id, text"
+  - "Connection registry: gateway → videos it has viewers for"
+steps:
+  - phase: requirements
+    title: "Post, watch, scroll back"
+    say: "Post a comment, see new comments live, and load recent ones on join. Viewers vastly outnumber commenters, and one broadcast can have a million viewers."
+    points: ["Post / live / history", "Read-dominated", "1M viewers on one video"]
+  - phase: estimation
+    title: "Fan-out is the number"
+    say: "A huge broadcast might get thousands of comments a second and a million viewers, which naively is billions of deliveries a second. So we can't send everything to everyone; we batch per second and cap how many comments each viewer gets."
+    points: ["~5k comments/s on a big video", "~1M viewers", "Batch + sample"]
+  - phase: api
+    title: "Post over HTTP, read over SSE"
+    say: "Posting is a normal POST. Live comments come over a server-sent event stream per video, and scrolling back is a cursor-paginated GET."
+    points: ["POST comment", "SSE stream", "Cursor history"]
+  - phase: data_model
+    title: "Comments partitioned by video"
+    say: "Comments in a wide-column store partitioned by video with time-sortable ids, so 'latest comments for this video' is one partition read."
+    points: ["Partition by video_id", "Time-sortable ids", "Connection registry"]
+  - phase: high_level
+    title: "Write, publish, fan out through gateways"
+    say: "Comments are written by the comment service to Cassandra and published to a pub/sub channel for the video. SSE gateways hold viewer connections and subscribe to channels for the videos their viewers watch, batching and pushing comments each second."
+    points: ["Comment service → Cassandra", "Pub/sub per video", "SSE gateways batch + push"]
+    reveal: [viewers, lb, gateways, comment_svc, recent, store, bus]
+  - phase: deep_dive
+    title: "Fan-out, huge broadcasts, catching up"
+    say: "Deep dives: routing comments to the right gateways, coping with a million-viewer broadcast, and history when joining."
+    points: ["Subscribe per video", "Batch and sample", "Recent comments from cache"]
+  - phase: tradeoffs
+    title: "Wrap up"
+    say: "Sampling on huge streams means not everyone sees every comment, which matches what a human can read anyway. Pub/sub is best effort, fine for comments. And SSE is simpler than WebSockets for one-way updates."
+    points: ["Sampling for huge streams", "Best-effort delivery", "SSE for one-way"]
+deep_dives:
+  - id: routing
+    title: "Getting comments to the right viewers"
+    question: "A comment is posted. How does it reach the viewers of that video, who are spread across hundreds of servers?"
+    asks: ["How do you broadcast comments to viewers?", "How do gateways know which comments to send?"]
+    answer: "Each SSE gateway subscribes to a pub/sub channel for every video at least one of its connected viewers is watching, and unsubscribes when the last one leaves. The comment service publishes each comment once to that video's channel. Every gateway with viewers of that video receives it and writes it to its local connections. Only relevant gateways get each comment."
+    points: ["Gateway subscribes per watched video", "Publish once per comment", "Local fan-out on the gateway"]
+    options:
+      - { level: bad, idea: "Broadcast every comment to every gateway", why: "Most gateways have no viewers for most videos." }
+      - { level: good, idea: "Look up each viewer's gateway and send individually", why: "Millions of point sends for one comment." }
+      - { level: great, idea: "Per-video channels that gateways subscribe to", why: "One publish, delivered only where viewers are." }
+  - id: huge-stream
+    title: "A million-viewer broadcast"
+    question: "A celebrity goes live and a million people watch and comment. What breaks, and how do you fix it?"
+    asks: ["How do you handle very popular live videos?", "What if there are thousands of comments per second?"]
+    answer: "Nobody can read five thousand comments a second, so gateways batch comments per video into one push every second or so, and on very busy videos sample, for example the hundred most relevant per second, always including the viewer's own comments and friends'. The pub/sub channel for a hot video can be sharded, and gateways add capacity by connection count."
+    points: ["Batch once a second", "Sample on busy videos", "Always show own and friends' comments", "Shard hot channels"]
+    options:
+      - { level: bad, idea: "Push every comment to every viewer", why: "Billions of messages a second and an unreadable screen." }
+      - { level: good, idea: "Batch per second", why: "Cuts messages a lot but still too much on the biggest videos." }
+      - { level: great, idea: "Batch, sample with relevance, keep own and friends' comments", why: "Bounded work per viewer and the experience people actually want." }
+  - id: catch-up
+    title: "Joining a broadcast mid-way"
+    question: "I join a live video ten minutes in. What comments do I see, and how do I scroll back?"
+    asks: ["How do you load comment history?", "How do you paginate older comments?"]
+    answer: "On connect the gateway sends the most recent fifty or so comments from a per-video cache, a capped list in Redis, then streams new ones. Scrolling back calls the history API with a cursor on the time-sortable comment id, reading Cassandra's partition for that video in order."
+    points: ["Recent comments from a capped cache", "Then live stream", "Cursor on time-sortable id"]
+    options:
+      - { level: bad, idea: "Replay every comment since the start", why: "Thousands of comments flood the client." }
+      - { level: good, idea: "Query the database for the latest on every join", why: "Works, but a million joins hammer one partition." }
+      - { level: great, idea: "Capped recent list in cache, cursor history from the store", why: "Cheap joins and efficient scroll-back." }
+rubric:
+  requirements: ["Post / live / history", "Read-dominated", "1M viewers on one video"]
+  estimation: ["~5k comments/s on a big video", "~1M viewers", "Batch + sample"]
+  api: ["POST comment", "SSE stream", "Cursor history"]
+  data_model: ["Partition by video_id", "Time-sortable ids", "Connection registry"]
+  high_level: ["Comment service → Cassandra", "Pub/sub per video", "SSE gateways batch + push"]
+  deep_dive: ["Subscribe per video", "Batch and sample", "Recent comments from cache"]
+  tradeoffs: ["Sampling for huge streams", "Best-effort delivery", "SSE for one-way"]
+pitfalls:
+  - "Polling for new comments."
+  - "Sending every comment to every gateway."
+  - "Promising every viewer sees every comment on huge streams."
+levels:
+  mid: "Comments stored, some push mechanism to viewers."
+  senior: "SSE gateways with per-video pub/sub subscriptions, batching, and cached recent history."
+  staff: "Sampling and relevance on huge streams, hot-channel sharding, and multi-region delivery."
+reference:
+  blocks:
+    - ["viewers", "client", 0, 0, {"label": "Viewers", "rps": 40000, "readRatio": 0.95}]
+    - ["lb", "load_balancer", 260, 0, {"label": "Edge LB", "tech": "AWS ALB (HTTP/2)"}]
+    - ["gateways","service",520,0,{"label":"SSE gateways","tech":"Go SSE servers, ~100k connections each","note":"Subscribe per watched video, batch + push","replicas":67}]
+    - ["comment_svc","service",520,150,{"label":"Comment service","tech":"Go service","note":"Write, publish, history","replicas":4}]
+    - ["recent", "cache", 780, 0, {"label": "Recent comments", "tech": "Redis capped lists", "hitRate": 0.95}]
+    - ["store","database",780,150,{"label":"Comment store","tech":"Cassandra, partition = video_id","replicas":2}]
+    - ["bus", "queue", 780, 300, {"label": "Per-video channels", "tech": "Redis Pub/Sub (sharded)"}]
+  arrows:
+    - ["viewers", "lb", "SSE stream + POST comments"]
+    - ["lb", "gateways", "reads", "SSE /comments/stream"]
+    - ["lb", "comment_svc", "writes", "POST /comments"]
+    - ["gateways", "recent", "reads", "last 50 on connect"]
+    - ["comment_svc", "store", "insert comment"]
+    - ["comment_svc", "bus", "writes", "PUBLISH video:{id}"]
+    - ["bus", "gateways", "push", "SUBSCRIBE watched videos"]
+# How to defend each block when the interviewer points at it.
+defend:
+  lb: {"why": "Routes long-lived SSE streams to gateways and comment posts to the comment service.", "alternatives": ["Envoy."], "questions": [{"q": "Why separate gateways from the comment service?", "a": "Gateways scale with connections, the comment service with writes; mixing them means a viewer surge slows posting."}]}
+  gateways: {"why": "Hold viewers' SSE connections, subscribe to the channels of the videos they watch, batch and push.", "alternatives": ["WebSockets if viewers also sent over the same connection."], "questions": [{"q": "A gateway dies?", "a": "Viewers reconnect to another; it sends the recent comments again, so they lose only a second or two."}]}
+  comment_svc: {"why": "Stores comments, publishes them to the video's channel and maintains the recent list.", "alternatives": [], "questions": [{"q": "Moderation?", "a": "A fast filter for banned words before publishing, and async ML review that can retract comments."}]}
+  recent: {"why": "A capped list of the latest comments per video so joins never hit the database.", "alternatives": [], "questions": [{"q": "How is it kept up to date?", "a": "The comment service LPUSHes and LTRIMs to fifty on every post."}]}
+  store: {"why": "Append-heavy, partitioned by video, read in time order: a wide-column store fits.", "alternatives": ["DynamoDB."], "questions": [{"q": "Hot partition on a huge video?", "a": "Bucket the partition by video and minute, so writes spread across partitions."}]}
+  bus: {"why": "Per-video channels so each comment is published once and reaches only gateways with viewers.", "alternatives": ["Kafka if we needed durability; NATS."], "questions": [{"q": "Is Redis Pub/Sub reliable?", "a": "No, it's fire and forget, which is acceptable for live comments since they're also stored."}]}

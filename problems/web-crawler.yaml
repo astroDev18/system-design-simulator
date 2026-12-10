@@ -1,0 +1,144 @@
+id: web-crawler
+title: "Web crawler"
+difficulty: hard
+tags: ["crawling", "queues"]
+names: ["web crawler", "googlebot", "crawler", "spider"]
+keywords: ["crawl", "crawler", "crawling", "urls", "pages", "web", "robots", "frontier", "politeness", "links"]
+prompt: "Design a web crawler that downloads billions of pages to build a search index, starting from seed URLs, following links, and being polite to every site."
+patterns: ["pattern-long-running-tasks", "tech-kafka", "concept-sharding"]
+core_entities:
+  - "URL: normalized url, domain, priority, last crawled"
+  - "Page: content hash, text, links"
+  - "Domain: robots rules, crawl delay, next allowed time"
+requirements:
+  functional:
+    - "Start from seed URLs and follow links."
+    - "Download and store page content for indexing."
+    - "Respect robots.txt and per-site rate limits."
+    - "Recrawl pages based on how often they change."
+  non_functional:
+    - "Crawl ~10B pages in a few weeks."
+    - "Never hammer a single site."
+    - "Fault tolerant: crashes don't lose or redo massive work."
+    - "Avoid duplicates and traps."
+  out_of_scope:
+    - "Ranking and the search index itself, JavaScript rendering (mention headless browsers)."
+estimates:
+  - { label: "Pages", value: "~10B pages in ~5 days ≈ 25k pages/s" }
+  - { label: "Storage", value: "~100 KB per page → ~1 PB raw, compressed less" }
+  - { label: "Bandwidth", value: "25k × 100 KB ≈ 2.5 GB/s" }
+api:
+  - "Internal only: add seed URLs; frontier hands URLs to fetchers; parsed links go back into the frontier"
+data_model:
+  - "frontier: priority queues + per-domain queues (URL, priority, depth)"
+  - "seen URLs: Bloom filter + key-value store of url_hash → last crawled"
+  - "content: S3 objects keyed by url_hash; content_hash for dedup"
+  - "domains: robots rules, crawl delay, next_fetch_at"
+steps:
+  - phase: requirements
+    title: "Fetch, follow, be polite"
+    say: "Start from seeds, download pages, extract links and follow them, store content for indexing, and recrawl over time. Constraints: billions of pages in days, never overload a site, survive failures, and avoid duplicates and crawler traps."
+    points: ["Fetch / parse / follow", "Politeness", "Dedup + traps"]
+  - phase: estimation
+    title: "25k pages a second"
+    say: "Ten billion pages in five days is about twenty-five thousand pages a second, around two and a half gigabytes a second of bandwidth and a petabyte of content. That means hundreds of fetcher machines and a distributed frontier."
+    points: ["~25k pages/s", "~2.5 GB/s", "~1 PB content"]
+  - phase: api
+    title: "Internal pipeline"
+    say: "There's no public API; the interfaces are internal: seeds into the frontier, the frontier hands out URLs, fetchers store content and send parsed links back."
+    points: ["Seeds → frontier", "Frontier → fetchers", "Links → frontier"]
+  - phase: data_model
+    title: "Frontier, seen set, content"
+    say: "The frontier holds URLs to crawl in priority and per-domain queues. A seen set of URL hashes avoids recrawling. Content goes to S3 keyed by URL hash, with a content hash to detect duplicate pages. Domain records hold robots rules and the next allowed fetch time."
+    points: ["Priority + per-domain queues", "Seen set", "Content + content hash"]
+  - phase: high_level
+    title: "Frontier, fetchers, parsers"
+    say: "A URL frontier service schedules what to fetch, respecting each domain's delay. Fetchers download pages, with DNS caching, and store raw content in S3, publishing a fetched event to Kafka. Parsers extract text and links, dedupe content, and push new links back to the frontier after a seen check."
+    points: ["Frontier schedules politely", "Fetchers → S3 + Kafka", "Parsers → links back"]
+    reveal: [seeds, frontier, frontier_db, to_fetch, fetchers, content, fetched, parsers, seen]
+  - phase: deep_dive
+    title: "Politeness, dedup and traps, fault tolerance"
+    say: "Deep dives: per-domain politeness, avoiding duplicates and traps, and recovering from crashes."
+    points: ["Per-domain queues + delay", "Bloom + content hash + depth", "Durable stages"]
+  - phase: tradeoffs
+    title: "Wrap up"
+    say: "Politeness limits how fast big sites can be crawled. Bloom filters save huge memory at the cost of rarely skipping a new URL. And separating fetching from parsing adds a queue but lets each scale and fail independently."
+    points: ["Polite over fast", "Bloom false positives", "Decoupled stages"]
+deep_dives:
+  - id: politeness
+    title: "Being polite to websites"
+    question: "How do you crawl twenty-five thousand pages a second without hammering any single site?"
+    asks: ["How do you respect robots.txt?", "How do you rate limit per domain?", "How does the URL frontier work?"]
+    answer: "The frontier keeps a queue per domain and a heap of domains ordered by their next allowed fetch time. A fetcher takes the domain at the top only when its time has come, fetches one URL, and the domain's next time is pushed out by its crawl delay from robots.txt or an adaptive default based on response times. Robots rules are fetched and cached per domain before any page. All of a domain's URLs are sharded to the same frontier node so one place enforces its limit."
+    points: ["Queue per domain", "Heap by next allowed time", "Crawl-delay from robots.txt, adaptive", "Shard frontier by domain"]
+    options:
+      - { level: bad, idea: "One global FIFO queue of URLs", why: "Consecutive links from one site hit it many times a second." }
+      - { level: good, idea: "A global rate limit per domain checked before each fetch", why: "Fetchers keep picking blocked URLs and wasting time." }
+      - { level: great, idea: "Per-domain queues scheduled by next-allowed time, sharded by domain", why: "Fetchers always have polite work and no site is overloaded." }
+  - id: dedup-traps
+    title: "Duplicates and crawler traps"
+    question: "How do you avoid crawling the same page twice, or getting stuck in an infinite calendar of links?"
+    asks: ["How do you detect duplicate URLs?", "What's a crawler trap?", "Why use a Bloom filter in a crawler?"]
+    answer: "Normalize URLs first: lowercase the host, drop fragments and tracking parameters, sort query params. A Bloom filter of URL hashes says 'probably seen' cheaply, backed by a key-value store for exact checks and last-crawled times. Store a content hash too, so mirror pages with different URLs are recognized. For traps, cap depth per domain and URLs per domain, and detect repeating path patterns."
+    points: ["Normalize URLs", "Bloom filter + KV for seen", "Content hash for mirrors", "Depth and per-domain caps"]
+    options:
+      - { level: bad, idea: "Store every URL in a hash set in memory", why: "Billions of URLs don't fit on one machine." }
+      - { level: good, idea: "Seen set in a distributed key-value store", why: "Exact, but a network lookup for every one of billions of links." }
+      - { level: great, idea: "Normalized URLs, Bloom filter front, KV backing, content hashes and trap limits", why: "Cheap checks, few duplicates, and no infinite loops." }
+  - id: fault-tolerance
+    title: "Surviving crashes"
+    question: "A fetcher machine dies with thousands of URLs in flight. What happens?"
+    asks: ["How do you make the crawler fault tolerant?", "What if a stage crashes?"]
+    answer: "Each stage hands off through durable queues. The frontier marks URLs as leased to a fetcher with a timeout; if the fetcher doesn't report back, they're released. Fetched pages are written to S3 before the event is published, and parsers commit Kafka offsets only after processing. So a crash just means some URLs are re-fetched, which is harmless because writes are keyed by URL hash."
+    points: ["Leases on frontier URLs", "Store before publish", "Commit offsets after processing", "Idempotent writes"]
+    options:
+      - { level: bad, idea: "Keep the frontier in each fetcher's memory", why: "A crash loses its whole queue." }
+      - { level: good, idea: "Durable frontier, but no leases", why: "Work handed to a dead fetcher is lost until someone notices." }
+      - { level: great, idea: "Durable queues, leases with timeouts, idempotent keyed writes", why: "Crashes only cause a few harmless refetches." }
+rubric:
+  requirements: ["Fetch / parse / follow", "Politeness", "Dedup + traps"]
+  estimation: ["~25k pages/s", "~2.5 GB/s", "~1 PB content"]
+  api: ["Seeds → frontier", "Frontier → fetchers", "Links → frontier"]
+  data_model: ["Priority + per-domain queues", "Seen set", "Content + content hash"]
+  high_level: ["Frontier schedules politely", "Fetchers → S3 + Kafka", "Parsers → links back"]
+  deep_dive: ["Per-domain queues + delay", "Bloom + content hash + depth", "Durable stages"]
+  tradeoffs: ["Polite over fast", "Bloom false positives", "Decoupled stages"]
+pitfalls:
+  - "A single global URL queue with no per-domain politeness."
+  - "Keeping the seen set or frontier only in memory."
+  - "No URL normalization or trap limits."
+levels:
+  mid: "Fetch, parse and follow links with a queue and a seen set."
+  senior: "Per-domain politeness, normalized URLs with Bloom-filter dedup, durable stages with leases."
+  staff: "Recrawl prioritization by change rate, JavaScript rendering cost, and DNS and bandwidth planning."
+reference:
+  blocks:
+    - ["seeds", "client", 0, 0, {"label": "Seed + recrawl scheduler", "rps": 25000, "readRatio": 0}]
+    - ["frontier","service",260,0,{"label":"URL frontier","tech":"Go service, sharded by domain","note":"Per-domain queues, next-allowed heap","replicas":42}]
+    - ["frontier_db","database",520,0,{"label":"Frontier store","tech":"RocksDB per shard (or Redis)","replicas":25}]
+    - ["to_fetch", "queue", 520, 150, {"label": "fetch-tasks", "tech": "Kafka, key = domain"}]
+    - ["fetchers","worker",780,0,{"label":"Fetchers","tech":"Go, async HTTP + DNS cache","note":"Download pages","replicas":84}]
+    - ["content","object_storage",1560,0,{"label":"Page store","tech":"S3, key = url_hash","replicas":9}]
+    - ["fetched", "queue", 1040, 0, {"label": "fetched-pages", "tech": "Kafka"}]
+    - ["parsers","worker",1300,0,{"label":"Parsers","tech":"Python workers","note":"Text, links, content hash, normalize","replicas":84}]
+    - ["seen","database",1560,150,{"label":"Seen URLs","tech":"Bloom filter in memory + DynamoDB","note":"url_hash → last crawled","replicas":25}]
+  arrows:
+    - ["seeds", "frontier", "add URLs"]
+    - ["frontier", "frontier_db", "persist queues"]
+    - ["frontier", "to_fetch", "writes", "URLs whose domain is due"]
+    - ["to_fetch", "fetchers", "consume"]
+    - ["fetchers", "content", "PUT raw page"]
+    - ["fetchers", "fetched", "publish fetched event"]
+    - ["fetched", "parsers", "consumer group"]
+    - ["parsers", "seen", "check + mark seen"]
+    - ["parsers", "content", "store extracted text"]
+# How to defend each block when the interviewer points at it.
+defend:
+  frontier: {"why": "Decides what to fetch next: priority, per-domain queues and politeness delays, sharded by domain.", "alternatives": ["Apache Nutch / StormCrawler frontier."], "questions": [{"q": "How are new links added?", "a": "Parsers send new, unseen links back to the frontier shard that owns their domain."}]}
+  frontier_db: {"why": "Persists the frontier's queues so a restart doesn't lose them.", "alternatives": ["Redis with AOF."], "questions": [{"q": "Billions of URLs in the frontier?", "a": "Each shard keeps the head of each domain queue in memory and the rest on disk."}]}
+  to_fetch: {"why": "Hands due URLs to fetchers, keyed by domain.", "alternatives": ["SQS."], "questions": [{"q": "Why key by domain?", "a": "One consumer handles a domain's URLs at a time, which helps keep its fetches polite."}]}
+  fetchers: {"why": "Download pages with async I/O and a local DNS cache, honoring timeouts and size limits.", "alternatives": ["Headless Chrome for JavaScript-heavy sites, at much higher cost."], "questions": [{"q": "Why cache DNS?", "a": "DNS lookups can take tens of milliseconds and would be a bottleneck at 25k pages a second."}]}
+  content: {"why": "Raw pages and extracted text, durable and cheap, keyed by URL hash.", "alternatives": ["HDFS."], "questions": [{"q": "Same content at two URLs?", "a": "A content hash identifies it; we store one copy and point both URLs at it."}]}
+  fetched: {"why": "Decouples fetching from parsing so each scales separately.", "alternatives": [], "questions": [{"q": "Parsers fall behind?", "a": "Fetched pages wait in Kafka; add parser consumers."}]}
+  parsers: {"why": "Extract text and links, normalize URLs, dedupe content, and send new links to the frontier.", "alternatives": [], "questions": [{"q": "A page with 10,000 links?", "a": "Cap links per page and per domain to avoid traps and spam."}]}
+  seen: {"why": "A Bloom filter answers 'probably seen' in memory; the key-value store gives exact last-crawled times.", "alternatives": [], "questions": [{"q": "Bloom false positives?", "a": "A new URL is occasionally skipped; it'll usually be discovered again from another link."}]}

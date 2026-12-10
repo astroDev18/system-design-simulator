@@ -1,0 +1,116 @@
+id: payments-ledger
+title: Payments and wallet ledger
+difficulty: hard
+tags: [consistency, idempotency, money]
+prompt: Design the payments system for an app where users deposit money through card and bank providers, hold a wallet balance, and withdraw.
+requirements:
+  functional:
+    - Deposit via card / bank transfer providers; withdraw to a bank account.
+    - Show the user's balance and transaction history.
+    - Handle provider webhooks (success, failure, refunds, chargebacks).
+  non_functional:
+    - Never lose or double-count money; every balance change is auditable.
+    - Retries from clients and providers are safe (idempotent).
+    - Balance reads fast; the books reconcile with the providers daily.
+  out_of_scope:
+    - Building a card processor; KYC flows (mention as a gate before withdrawals).
+estimates:
+  - { label: Volume, value: "~2M payments/day ≈ 25/s average, ~500/s peak on big events" }
+  - { label: Balance reads, value: "~50x writes: ~1–25k/s" }
+  - { label: Storage, value: "2M × 4 ledger rows × ~200 B ≈ 1.6 GB/day; keep 7+ years" }
+api:
+  - "POST /deposits {amount, currency, method_id} + Idempotency-Key → {payment_id, status: pending}"
+  - "POST /withdrawals {amount, destination_id} + Idempotency-Key"
+  - "POST /webhooks/{provider} (signature verified)"
+  - "GET /wallet → {available, pending}"
+data_model:
+  - "payments: id, user_id, provider, provider_ref (unique), amount, status (state machine), idempotency_key (unique)"
+  - "ledger_entries: id, transaction_id, account_id, amount (+/-), created_at — append-only, double-entry (each transaction sums to zero)"
+  - "balances: account_id, available, version (derived from the ledger, updated in the same DB transaction)"
+  - "outbox: events written in the same transaction, published to Kafka by a relay"
+steps:
+  - phase: requirements
+    title: Money rules first
+    say: Scope deposits, withdrawals, balance and webhooks. Then state the rules that shape everything, no lost or double-counted money, every change auditable, and every retry safe.
+    points: [Deposit / withdraw / balance, Exactly-once effect, Auditability]
+  - phase: estimation
+    title: Low volume, high stakes
+    say: A couple of million payments a day is only tens per second, hundreds at peak. This is not a scale problem; it's a correctness problem. A single well-run Postgres primary handles it, which lets us use real transactions.
+    points: ["~25/s, ~500/s peak", Correctness > scale, Relational DB with transactions]
+  - phase: api
+    title: Idempotent writes
+    say: Every money-moving call takes an idempotency key. A deposit returns pending right away because providers confirm later through webhooks, which we verify by signature.
+    points: [Idempotency-Key header, Pending until webhook, Verify webhook signatures]
+  - phase: data_model
+    title: Double-entry ledger
+    say: The heart is an append-only, double-entry ledger. Each transaction writes entries that sum to zero, for example debit the provider clearing account and credit the user's wallet. The balance is derived from it and updated in the same database transaction, with an outbox row for events.
+    points: [Append-only entries, Entries sum to zero, Balance + outbox in same transaction]
+  - phase: high_level
+    title: Payments service, ledger, async edges
+    say: The payments service owns the state machine and the ledger in Postgres. Provider calls happen outside the database transaction. Webhooks land on their own endpoint, are de-duplicated by provider reference, and advance the state. An outbox relay publishes events to Kafka for notifications, risk and the warehouse.
+    points: [State machine per payment, Webhooks deduped by provider ref, Outbox → Kafka]
+    reveal: [users, lb, payments, ledger_db, replica, events, consumers, warehouse]
+  - phase: deep_dive
+    title: Idempotency and the provider call
+    say: The dangerous moment is calling the provider. We record the attempt and its idempotency key before the call, pass the key to the provider, and if we time out we don't guess. We mark it unknown and resolve it by querying the provider or waiting for the webhook.
+    points: [Record before calling, Pass key to provider, Unknown → reconcile, don't retry blindly]
+  - phase: tradeoffs
+    title: Wrap up
+    say: Close with reconciliation, a daily job matching our ledger to provider settlement files and flagging breaks. And the trade-offs, strong consistency over availability on the write path, and the outbox's extra moving part in exchange for never losing an event.
+    points: [Daily reconciliation, Consistency over availability, Outbox]
+deep_dives:
+  - id: double-spend
+    title: Double withdrawals
+    question: A user taps withdraw twice quickly, or two devices withdraw at once. How do you stop them overdrawing?
+    answer: The withdrawal and the balance check happen in one database transaction that locks the wallet row, either SELECT FOR UPDATE or an optimistic version check, and a check constraint keeps available balance from going negative. A double tap carries the same idempotency key, so the second request returns the first result.
+    points: [Row lock or version check, Constraint on balance, Idempotency key returns the first result]
+  - id: webhooks
+    title: Webhooks out of order
+    question: The provider sends "succeeded" twice and a "failed" after it. What does your system do?
+    answer: Webhooks are verified, stored, and de-duplicated by the provider's event id. Then they drive a state machine that only allows valid transitions, so a duplicate success is a no-op and a failed after succeeded is rejected and flagged; a real reversal comes as its own refund or chargeback event with its own ledger entries.
+    points: [Verify signature, Dedupe on event id, State machine rejects invalid transitions]
+  - id: outbox
+    title: Events without dual writes
+    question: How do you make sure the notification and risk systems hear about every completed payment?
+    answer: The transactional outbox. In the same database transaction that writes the ledger, we insert an event row. A relay, or change data capture like Debezium, publishes those rows to Kafka. If the publish fails it retries, and consumers de-dupe by event id. We never write the DB and Kafka separately and hope both succeed.
+    points: [Outbox row in same transaction, Relay or CDC to Kafka, Consumers dedupe]
+    try: Take the Kafka block down. Payments still succeed; events wait in the outbox.
+rubric:
+  requirements: [Correctness and auditability stated, Idempotent retries, Webhooks in scope]
+  estimation: [Recognizes low volume, Picks consistency over scale]
+  api: [Idempotency keys on money endpoints, Async pending status, Webhook verification]
+  data_model: [Double-entry append-only ledger, Balance updated transactionally, Unique provider ref]
+  high_level: [State machine, Provider calls outside DB transaction, Outbox/CDC for events]
+  deep_dive: [Concurrency control on withdrawals, Unknown outcome handling, Webhook dedupe/ordering]
+  tradeoffs: [Reconciliation, CAP choice on writes]
+pitfalls:
+  - A mutable balance column with no ledger behind it.
+  - Retrying a timed-out provider call without an idempotency key.
+  - Writing to the DB and Kafka separately (dual write).
+reference:
+  blocks:
+    - ["users", "client", 0, 160, {"label": "App + providers", "rps": 2000, "readRatio": 0.95}]
+    - ["lb", "load_balancer", 260, 160, {"label": "API LB (L7)", "tech": "AWS ALB", "note": "Routes app calls and provider webhooks"}]
+    - ["payments", "service", 520, 160, {"label": "Payments service", "tech": "Go service", "note": "State machine, idempotency, ledger writes", "replicas": 4}]
+    - ["ledger_db", "database", 780, 60, {"label": "Ledger (primary)", "tech": "Postgres, synchronous standby", "note": "Payments, ledger entries, balances, outbox"}]
+    - ["replica", "read_replica", 780, 220, {"label": "Read replicas", "tech": "Postgres streaming replicas", "note": "History and statements", "replicas": 2}]
+    - ["events", "queue", 780, 380, {"label": "ledger-events", "tech": "Kafka via outbox relay", "note": "Committed changes, in order"}]
+    - ["consumers", "worker", 1040, 380, {"label": "Notify / risk / warehouse", "tech": "Consumer groups", "note": "Each subscriber reads at its own pace", "replicas": 3}]
+    - ["warehouse", "object_storage", 1040, 540, {"label": "Warehouse", "tech": "S3 + Redshift", "note": "Reporting and reconciliation"}]
+  arrows:
+    - ["users", "lb", "HTTPS API + signed webhooks"]
+    - ["lb", "payments", "/payments, /webhooks"]
+    - ["payments", "ledger_db", "SQL txn: payment + entries + outbox row"]
+    - ["payments", "replica", "reads", "history, statements"]
+    - ["ledger_db", "events", "writes", "outbox relay publishes committed rows"]
+    - ["events", "consumers", "consumer groups"]
+    - ["consumers", "warehouse", "append events"]
+# How to defend each block when the interviewer points at it.
+defend:
+  lb: {"why": "One HTTP entry for app calls and provider webhooks; terminates TLS and routes by path.", "alternatives": [], "questions": [{"q": "How do you trust a webhook?", "a": "Verify the provider's signature and timestamp, then process idempotently on the provider's event id."}]}
+  payments: {"why": "Owns the payment state machine and writes the payment, its ledger entries and an outbox row in one transaction, deduped by idempotency key.", "alternatives": [], "questions": [{"q": "The provider call times out; did it charge?", "a": "Unknown, so the payment stays pending. Reconcile by querying the provider with our reference, or wait for the webhook; never retry blindly with a new reference."}]}
+  ledger_db: {"why": "Money needs transactions, constraints and row locks, so a relational primary with a synchronous standby for failover without losing committed writes.", "alternatives": ["CockroachDB/Spanner if one primary's write rate isn't enough.", "DynamoDB: possible, but multi-row transactions and ledger queries get harder."], "questions": [{"q": "Two withdrawals at once?", "a": "Lock the balance row (or a conditional update with a version) inside the transaction, so the second sees the reduced balance and fails if it's not enough."}, {"q": "Why a synchronous standby?", "a": "Async replication can lose the last few committed writes on failover; for money that's not acceptable."}]}
+  replica: {"why": "History and statements are read-heavy and can be a moment behind, so they go to replicas and keep load off the primary.", "alternatives": [], "questions": [{"q": "A user pays then immediately sees an old balance?", "a": "Balance reads after a write go to the primary for that user (read-your-writes); history can come from replicas."}]}
+  events: {"why": "The transactional outbox: events are rows written in the same transaction as the money movement, then published to Kafka by a relay. No event without the commit, no commit without the event.", "alternatives": ["Writing to Kafka directly from the service: a crash between DB commit and publish loses the event."], "questions": [{"q": "Duplicates?", "a": "The relay is at least once, so consumers dedupe on event id."}]}
+  consumers: {"why": "Notifications, risk checks and the warehouse each read the event stream at their own pace without touching the ledger.", "alternatives": [], "questions": [{"q": "Risk needs to block a payment, not just observe it?", "a": "Then it's a synchronous check before the transaction, not a consumer; consumers are for things that can happen after."}]}
+  warehouse: {"why": "Analytics and reconciliation run here so heavy queries never touch the production ledger.", "alternatives": [], "questions": [{"q": "How do you reconcile with the provider?", "a": "Daily: load the provider's settlement file, join on provider_ref, and flag mismatches in amount or status for review."}]}

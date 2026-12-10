@@ -1,0 +1,110 @@
+id: notifications
+title: Notification service
+difficulty: medium
+tags: [queues, retries, third-party]
+prompt: Design a service that other teams call to send notifications to users by push, SMS and email, respecting user preferences.
+requirements:
+  functional:
+    - Internal services send a notification to a user (or a batch of users) with a template and data.
+    - Delivered over push, SMS or email based on the user's preferences and opt-outs.
+    - Scheduled sends and per-user rate limits (no 40 pushes an hour).
+  non_functional:
+    - The caller gets a fast accept; delivery is asynchronous.
+    - At-least-once delivery with no visible duplicates; critical messages (OTP, security) prioritized.
+    - Survives a provider outage (APNs, Twilio, SES).
+  out_of_scope:
+    - Building the providers themselves; in-app inbox UI.
+estimates:
+  - { label: Volume, value: "~1B notifications/day ≈ 12k/s, marketing bursts ~100k/s" }
+  - { label: Split, value: "~80% push, 15% email, 5% SMS" }
+  - { label: Provider limits, value: "SMS providers allow far fewer sends/s than push; queue per channel" }
+api:
+  - "POST /notifications {user_ids, template_id, data, priority, idempotency_key, send_at?} → 202 {notification_id}"
+  - "PUT /users/{id}/preferences {channels, quiet_hours, opt_outs}"
+data_model:
+  - "notifications: id, idempotency_key (unique), user_id, template_id, channel, status, attempts"
+  - "preferences: user_id, channel opt-ins, quiet hours"
+  - "device tokens: user_id, platform, token"
+steps:
+  - phase: requirements
+    title: Who calls and what's guaranteed
+    say: Clarify the callers, internal services, and the channels. Then the guarantees, accepted fast and delivered asynchronously, at least once with dedupe, and priority for things like one-time passcodes.
+    points: [Internal API, Push / SMS / email, Async + priority]
+  - phase: estimation
+    title: Size and bursts
+    say: A billion a day is twelve thousand a second on average, but marketing campaigns burst far higher. SMS providers throttle much lower than push. So we need queues to absorb bursts and separate lanes per channel.
+    points: ["12k/s avg, 100k/s bursts", Provider throttles differ, Queue per channel]
+  - phase: api
+    title: Accept fast
+    say: The send call validates, stores, enqueues and returns 202 with an id. It takes an idempotency key so a caller retrying doesn't double-send.
+    points: [202 Accepted, Idempotency key]
+  - phase: data_model
+    title: Track every send
+    say: A notifications table with status and attempt count, unique on the idempotency key, plus preferences and device tokens.
+    points: [Status per notification, Unique idempotency key, Preferences + device tokens]
+  - phase: high_level
+    title: Queues per channel
+    say: The API checks preferences and rate limits, writes the record, and publishes to a queue per channel and priority. Channel workers render the template, call the provider, and update status, retrying with backoff and moving poison messages to a dead-letter queue.
+    points: [Preferences check up front, Channel queues, Workers + retries + DLQ]
+    reveal: [callers, api, notif_db, prefs_cache, channel_q, push_workers, providers]
+  - phase: deep_dive
+    title: Retries without duplicates
+    say: Providers time out, and a timeout doesn't mean it failed. We retry with exponential backoff and jitter, pass the provider an idempotency key where supported, and record the provider's message id so we don't send twice.
+    points: [Backoff + jitter, Provider idempotency, DLQ for poison messages]
+  - phase: tradeoffs
+    title: Wrap up
+    say: The trade-offs are delay versus throughput during bursts, at-least-once versus exactly-once, and how far to go on failover, for example a second SMS provider for one-time passcodes.
+    points: [Priority lanes, At-least-once, Provider failover]
+deep_dives:
+  - id: priority
+    title: Priority
+    question: A marketing blast of 50 million pushes is going out. A user requests a login code. Does it wait?
+    answer: No. Critical messages go on their own high-priority queue with dedicated workers, so a backlog in the marketing lane never delays a one-time passcode. Marketing is also rate-limited at the source so it drains over time instead of all at once.
+    points: [Separate queues per priority, Dedicated workers, Throttle bulk sends]
+    try: Push traffic ×5 and watch the channel workers' backlog grow.
+  - id: provider-outage
+    title: Provider outage
+    question: Twilio is down for 20 minutes. What happens?
+    answer: Workers see errors, back off, and a circuit breaker stops hammering the provider. Messages wait in the queue. For critical SMS we fail over to a second provider; for the rest we deliver late. Anything past its useful life, like an expired passcode, is dropped rather than sent late.
+    points: [Circuit breaker, Secondary provider for critical, TTL on time-sensitive messages]
+  - id: dedupe
+    title: Duplicates
+    question: How do you avoid a user getting the same push twice?
+    answer: Idempotency at both ends. The API dedupes caller retries on a unique idempotency key. The worker records the attempt before calling the provider and the provider's message id after, so a retry after a crash checks the record first.
+    points: [Unique key on accept, Record attempts, Provider message id]
+rubric:
+  requirements: [Async accept, Channels and preferences, Priority for critical messages]
+  estimation: [Average and burst rates, Channel throughput differences]
+  api: [202 accept, Idempotency key]
+  data_model: [Status tracking, Preferences and tokens]
+  high_level: [Queue per channel/priority, Workers with retries and DLQ]
+  deep_dive: [Priority isolation, Provider failure handling, Dedupe]
+  tradeoffs: [Delivery semantics, Failover cost]
+pitfalls:
+  - Calling providers synchronously in the request.
+  - One shared queue, so marketing starves passcodes.
+  - Retrying with no backoff.
+reference:
+  blocks:
+    - ["callers", "client", 0, 160, {"label": "Internal services", "rps": 12000, "readRatio": 0.1}]
+    - ["api", "service", 260, 160, {"label": "Notification API", "tech": "Go service", "note": "Validates, dedupes, checks preferences", "replicas": 20}]
+    - ["prefs_cache", "cache", 520, 20, {"label": "Preferences cache", "tech": "Redis", "note": "Opt-ins and quiet hours per user", "replicas": 2, "hitRate": 0.95}]
+    - ["notif_db", "database", 520, 160, {"label": "Notifications DB", "tech": "Postgres, sharded by user_id", "note": "Status per notification; unique idempotency_key", "replicas": 4, "capacity": 15000}]
+    - ["channel_q", "queue", 520, 300, {"label": "Channel topics", "tech": "Kafka: push / email / sms", "note": "A topic per channel so a slow one can't block others"}]
+    - ["push_workers", "worker", 780, 300, {"label": "Channel workers", "tech": "Consumer group per channel", "note": "Render template, send, retry with backoff", "replicas": 36, "capacity": 500}]
+    - ["providers", "service", 1040, 300, {"label": "Providers", "tech": "APNs, FCM, SES, Twilio", "note": "External; each has its own rate limits", "replicas": 4, "capacity": 5000, "latencyMs": 80}]
+  arrows:
+    - ["callers", "api", "gRPC Send (idempotency key)"]
+    - ["api", "prefs_cache", "reads", "GET prefs:{user}"]
+    - ["api", "notif_db", "INSERT ... ON CONFLICT (idempotency_key)"]
+    - ["api", "channel_q", "writes", "produce to channel topic"]
+    - ["channel_q", "push_workers", "consumer group per channel"]
+    - ["push_workers", "providers", "send; retry with backoff"]
+# How to defend each block when the interviewer points at it.
+defend:
+  api: {"why": "One front door for every team: validates the request, dedupes on the idempotency key, applies user preferences and quiet hours, then enqueues per channel.", "alternatives": [], "questions": [{"q": "Why not let services call APNs directly?", "a": "Then every team re-implements preferences, dedupe, rate limits and retries, and users get spammed. Centralising it is the point."}]}
+  prefs_cache: {"why": "Preferences are read on every send and change rarely, so they're cached.", "alternatives": [], "questions": [{"q": "A user opts out; how fast does it apply?", "a": "Invalidate the cache key on update, so the next send sees it. Workers also re-check right before sending for long-queued messages."}]}
+  notif_db: {"why": "A row per notification with its status and a unique idempotency key, so duplicates are rejected and support can see what was sent.", "alternatives": ["DynamoDB with a conditional put on the key."], "questions": [{"q": "Exactly once?", "a": "No; at least once with dedupe. The unique key stops duplicate requests, and workers record 'sent' before acking so retries skip it."}]}
+  channel_q: {"why": "A topic per channel, so an email outage can't delay push notifications, and each channel scales and retries on its own.", "alternatives": ["SQS queue per channel."], "questions": [{"q": "Priorities?", "a": "Separate high and low priority topics per channel; OTPs go on high, marketing on low."}]}
+  push_workers: {"why": "Render the template, call the provider, retry with backoff on errors, and send to a dead-letter topic after N tries.", "alternatives": [], "questions": [{"q": "The provider rate-limits you?", "a": "A token bucket per provider in the workers; excess waits in Kafka instead of failing."}]}
+  providers: {"why": "The external services that actually deliver: APNs and FCM for push, SES for email, Twilio for SMS.", "alternatives": ["Several SMS providers with failover, since SMS is expensive and flaky."], "questions": [{"q": "Device token is invalid?", "a": "APNs/FCM say so; delete the token so you stop sending to it."}]}

@@ -1,0 +1,120 @@
+id: chat
+title: Chat app (1:1 and groups)
+difficulty: hard
+tags: [websockets, ordering, presence]
+prompt: Design a chat service like WhatsApp or Slack DMs with one-to-one and small group conversations, delivered in real time.
+requirements:
+  functional:
+    - Send and receive messages in 1:1 and group chats (up to ~100 members).
+    - Messages delivered in real time when online; stored and delivered later when offline.
+    - Message history, delivery and read receipts.
+  non_functional:
+    - Delivery under ~500 ms when both users are online.
+    - No message lost once the sender sees it as sent; ordered within a conversation.
+    - Highly available; tens of millions of concurrent connections.
+  out_of_scope:
+    - Voice/video calls, end-to-end encryption details (mention it).
+estimates:
+  - { label: Users, value: "100M daily users, ~20M connected at peak" }
+  - { label: Messages, value: "~40 messages per user per day ≈ 4B/day ≈ 46k/s, ~150k/s peak" }
+  - { label: Connections, value: "~50k WebSocket connections per gateway box → ~400 gateway servers at peak" }
+  - { label: Storage, value: "4B × ~200 B ≈ 800 GB/day ≈ 300 TB/year" }
+api:
+  - "WebSocket: send {conversation_id, client_msg_id, body} → ack {message_id, seq}"
+  - "WebSocket push: message {conversation_id, seq, sender, body}"
+  - "GET /conversations/{id}/messages?before_seq=… (history)"
+data_model:
+  - "messages: (conversation_id, seq) primary key, sender_id, body, created_at — partitioned by conversation_id (Cassandra-style wide rows)"
+  - "conversations / members: conversation_id, user_ids"
+  - "sessions: user_id → gateway server (in Redis, with TTL heartbeat)"
+steps:
+  - phase: requirements
+    title: Scope the chat
+    say: Confirm one-to-one and group sizes, whether offline delivery and history are in, and receipts. Then the two non-functionals that drive the design, low latency delivery and never losing a message once it shows as sent.
+    points: [1:1 + small groups, Offline delivery + history, Ordered and durable]
+  - phase: estimation
+    title: Connections are the scale
+    say: About forty-six thousand messages a second on average, a hundred fifty thousand at peak. The bigger number is twenty million open connections, which at fifty thousand per box means hundreds of gateway servers. Storage is around three hundred terabytes a year, so a horizontally scaled store.
+    points: ["~150k msgs/s peak", "20M connections", "~300 TB/year"]
+  - phase: api
+    title: WebSocket in, push out
+    say: Clients hold a WebSocket. Sending includes a client message id so retries are idempotent. The server acks with a sequence number, and pushes new messages down the socket. History is a normal paged HTTP call.
+    points: [WebSocket send + ack, client_msg_id for idempotency, Paged history]
+  - phase: data_model
+    title: Partition by conversation
+    say: Messages are stored partitioned by conversation id and sorted by a per-conversation sequence number. That makes history a single partition range read and gives us ordering. A session map in Redis says which gateway each online user is connected to.
+    points: ["(conversation_id, seq)", Per-conversation ordering, Session map user → gateway]
+  - phase: high_level
+    title: Gateways, chat service, store
+    say: Clients connect to gateway servers behind a load balancer. A message goes to the chat service, which assigns the sequence, writes it to the store, then publishes it to a queue. Delivery workers look up each recipient's gateway in the session map and push it; offline users get a push notification and fetch on reconnect.
+    points: [Stateful gateways, Persist before ack, Queue → delivery via session map]
+    reveal: [clients, lb, gateways, chat_svc, sessions, msg_store, deliver_q, delivery, push_providers]
+  - phase: deep_dive
+    title: Ordering and delivery guarantees
+    say: Ordering comes from one sequence counter per conversation, assigned by the chat service when it writes. Delivery is at least once, so clients de-duplicate by message id. The sender only sees "sent" after the write is durable.
+    points: [Per-conversation seq, At-least-once + client dedupe, Ack after durable write]
+  - phase: tradeoffs
+    title: Wrap up
+    say: Mention what you traded. Stateful gateways make deploys harder, so drain connections gracefully. Large groups would switch from push-to-each to a fan-out on read model. And end-to-end encryption moves message content out of our hands entirely.
+    points: [Draining stateful gateways, Large groups, E2E encryption]
+deep_dives:
+  - id: routing
+    title: Routing to the right connection
+    question: User A is connected to gateway 17 and B to gateway 203. How does A's message reach B?
+    answer: Each gateway records "user B is on gateway 203" in Redis when B connects, with a TTL refreshed by heartbeat. The delivery worker looks up B's gateway and sends the message to that gateway over an internal channel, which writes it to B's socket. If there's no entry, B is offline, so we send a push notification and B pulls on reconnect.
+    points: [Session map in Redis with TTL, Internal gateway-to-gateway push, Offline → push notification]
+  - id: ordering
+    title: Ordering
+    question: How do you guarantee messages show up in the right order?
+    answer: Per conversation, not globally. The chat service assigns a monotonically increasing sequence per conversation when it persists, for example with a conditional write or a counter in the conversation partition. Clients render by sequence and can detect gaps and backfill from history.
+    points: [Order per conversation, Sequence assigned at write, Clients detect gaps]
+  - id: reconnect
+    title: Flaky mobile connections
+    question: The phone goes through a tunnel and reconnects. Does it miss messages?
+    answer: No. The client tracks the last sequence it has for each conversation and on reconnect asks for anything after it. Combined with at-least-once delivery and de-dup by message id, nothing is lost or shown twice.
+    points: [Resume from last seq, Dedupe by id]
+    try: Take one gateway pool down and see delivery failures; that's why clients must reconnect and resync.
+rubric:
+  requirements: [Group size and offline delivery clarified, Ordering and durability named]
+  estimation: [Message rate, Concurrent connections drive gateway count, Storage growth]
+  api: [Persistent connection, Idempotent send with client id, History endpoint]
+  data_model: [Partition by conversation with sequence, Session/presence map]
+  high_level: [Gateways separate from chat logic, Persist then deliver, Offline path]
+  deep_dive: [Routing via session map, Per-conversation ordering, At-least-once + dedupe]
+  tradeoffs: [Stateful connection handling, Large groups, Encryption]
+pitfalls:
+  - Polling instead of a persistent connection.
+  - Global ordering instead of per-conversation.
+  - Acking before the message is durable.
+reference:
+  blocks:
+    - ["clients", "client", 0, 220, {"label": "Mobile clients", "rps": 50000, "readRatio": 0.3}]
+    - ["lb", "load_balancer", 260, 220, {"label": "Connection LB (L4)", "tech": "AWS NLB", "note": "Spreads WebSocket connections across gateways", "capacity": 100000}]
+    - ["gateways", "service", 520, 220, {"label": "WebSocket gateways", "tech": "Go, ~50k sockets per box", "note": "Hold sockets; relay sends in, pushes out", "replicas": 140, "capacity": 1000}]
+    - ["chat_svc", "service", 780, 220, {"label": "Chat service", "tech": "Go service", "note": "Assigns seq, persists, then enqueues delivery", "replicas": 80, "capacity": 1000}]
+    - ["msg_store", "database", 1040, 100, {"label": "Message store", "tech": "Cassandra, partition = conversation_id", "note": "History ordered by (conversation_id, seq)", "replicas": 12, "capacity": 20000}]
+    - ["deliver_q", "queue", 1040, 340, {"label": "Delivery queue", "tech": "Kafka, keyed by recipient", "note": "One event per recipient", "replicas": 6}]
+    - ["delivery", "worker", 780, 460, {"label": "Delivery workers", "tech": "Go consumer group", "note": "Find recipient's gateway and push, or notify", "replicas": 50, "capacity": 1000, "latencyMs": 10}]
+    - ["sessions", "database", 520, 460, {"label": "Session map", "tech": "Redis, user → gateway with TTL", "note": "Written on connect, refreshed by heartbeat", "replicas": 4, "capacity": 100000, "latencyMs": 1}]
+    - ["push_providers", "service", 1040, 560, {"label": "Push providers", "tech": "APNs + FCM", "note": "Offline users only (the sim sends it everything)", "replicas": 2, "capacity": 50000, "latencyMs": 50}]
+  arrows:
+    - ["clients", "lb", "WSS: send/ack, receive messages"]
+    - ["lb", "gateways", "TCP pass-through"]
+    - ["gateways", "chat_svc", "gRPC SendMessage"]
+    - ["gateways", "sessions", "SET user → gateway (TTL heartbeat)"]
+    - ["chat_svc", "msg_store", "INSERT (conversation_id, seq)"]
+    - ["chat_svc", "deliver_q", "writes", "produce one event per recipient"]
+    - ["deliver_q", "delivery", "consumer group"]
+    - ["delivery", "sessions", "GET recipient's gateway"]
+    - ["delivery", "gateways", "push", "gRPC Push to that gateway"]
+    - ["delivery", "push_providers", "offline: APNs / FCM notification"]
+# How to defend each block when the interviewer points at it.
+defend:
+  lb: {"why": "Chat connections are long-lived WebSockets, so an L4 balancer that just spreads TCP connections is enough and the cheapest per connection.", "alternatives": ["An L7 proxy (Envoy, HAProxy, ALB) handles WebSockets too via the HTTP Upgrade; worth it if you want auth or routing at the edge."], "questions": [{"q": "Why not an L7?", "a": "Nothing to route: every connection goes to the same gateway pool. L7 would parse HTTP for no gain. If I needed token checks at the edge I'd use Envoy, which handles WebSockets fine."}]}
+  gateways: {"why": "Stateful connection holders, kept separate from chat logic so deploying chat code doesn't drop 20 million sockets. They relay sends in and receive pushes out.", "alternatives": ["Managed WebSockets (Ably, AWS API Gateway): less ops, costly at this scale.", "MQTT brokers, which some messengers use on mobile."], "questions": [{"q": "How does a message reach a user on another gateway?", "a": "On connect the gateway writes 'user → gateway' to Redis with a TTL. A delivery worker looks up the recipient's gateway and pushes over gRPC; that gateway writes it to the socket. No entry means offline, so APNs/FCM instead."}, {"q": "How do you deploy gateways?", "a": "Drain slowly: stop accepting new connections, ask clients to reconnect in batches with jitter, then shut down, so you don't get a reconnect storm."}]}
+  chat_svc: {"why": "Owns the write path: assigns a per-conversation sequence number, persists the message, then enqueues delivery. Persist before ack, so an acked message is never lost.", "alternatives": ["Gateways writing to the store directly: fewer hops, but chat logic then ships with every gateway deploy."], "questions": [{"q": "How do you get ordering?", "a": "A per-conversation sequence. I'd route a conversation's writes to one owner (or use a conditional increment) so seq is monotonic; clients sort and dedupe by seq."}, {"q": "Client retries a send?", "a": "It reuses client_msg_id; the service dedupes on (conversation_id, client_msg_id) and returns the original seq."}]}
+  msg_store: {"why": "Huge write volume and reads that are always 'latest N messages in a conversation'. A wide-column store partitioned by conversation_id and clustered by seq makes that one partition range read.", "alternatives": ["ScyllaDB: same model, faster.", "Sharded Postgres or MySQL: fine early; resharding at hundreds of TB is painful."], "questions": [{"q": "A huge group chat makes a hot partition?", "a": "Bucket the partition key by time, e.g. (conversation_id, month), so one conversation spreads over many partitions while recent reads stay in one."}]}
+  sessions: {"why": "The routing table from user to gateway. In Redis with a TTL refreshed by heartbeats, so a crashed gateway's entries expire on their own.", "alternatives": ["Consistent hashing of users to gateways: no lookup, but every reconnect must land on that exact gateway."], "questions": [{"q": "A user is on two devices?", "a": "Store a set of (device → gateway) per user and push to each."}]}
+  deliver_q: {"why": "Decouples saving a message from delivering it. The sender's ack doesn't wait for delivery, and a slow or offline recipient can't back up the send path.", "alternatives": ["SQS: simpler, but no ordering per key without FIFO queues and their throughput limits."], "questions": [{"q": "Why key it by recipient?", "a": "So one recipient's messages are handled in order by one consumer, and a burst to one user doesn't block others."}]}
+  delivery: {"why": "Takes each recipient event, looks up their gateway and pushes to it, or sends a push notification if they're offline.", "alternatives": ["Gateways consuming Kafka themselves: every gateway would read every partition just to find its own users."], "questions": [{"q": "The push to a gateway fails?", "a": "Retry, then fall back to a push notification. The message is already stored, so the client fetches anything it missed on reconnect, using the last seq it saw."}]}
+  push_providers: {"why": "APNs and FCM are the only way to wake an app that's offline or backgrounded. External, so calls are rate-limited and retried.", "alternatives": ["Email digests for long-offline users."], "questions": [{"q": "Do you put message text in the push?", "a": "Usually a preview or nothing; with end-to-end encryption the push just tells the app to wake and fetch."}]}

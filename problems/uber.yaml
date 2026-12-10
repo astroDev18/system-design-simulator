@@ -1,0 +1,150 @@
+id: uber
+title: "Ride hailing (Uber)"
+difficulty: hard
+tags: ["geospatial", "real-time", "contention"]
+names: ["uber", "lyft", "ride hailing", "taxi app", "grab"]
+keywords: ["ride", "rides", "driver", "drivers", "rider", "pickup", "location", "nearby", "match", "trip", "eta"]
+prompt: "Design a ride-hailing app: riders request a ride, nearby drivers get matched, and both see each other's live location until the trip ends."
+patterns: ["concept-geospatial", "pattern-real-time-updates", "pattern-contention"]
+core_entities:
+  - "Rider"
+  - "Driver: status (offline|available|on_trip), location"
+  - "Ride: rider, driver, pickup, dropoff, status, fare"
+  - "Location update: driver, lat, lng, time"
+requirements:
+  functional:
+    - "Rider sees a fare estimate and requests a ride."
+    - "Match the request to a nearby available driver who accepts."
+    - "Both see live locations during pickup and the trip."
+    - "Complete the trip and charge."
+  non_functional:
+    - "Matching within seconds."
+    - "A driver is never assigned two rides at once."
+    - "Handle ~1M location updates per second."
+    - "High availability; location can be slightly stale."
+  out_of_scope:
+    - "Pricing models (surge mention), payments internals, driver onboarding."
+estimates:
+  - { label: "Drivers", value: "~5M online drivers, location every ~4 s ≈ 1.2M updates/s" }
+  - { label: "Rides", value: "~20M rides/day ≈ 250 requests/s, peaks ~10x" }
+  - { label: "Location data", value: "Only the latest location matters for matching; history goes to cold storage" }
+api:
+  - "POST /rides/estimate {pickup, dropoff} → fare"
+  - "POST /rides {pickup, dropoff} → ride_id (status: matching)"
+  - "POST /drivers/location {lat, lng} (every few seconds)"
+  - "PATCH /rides/{id} {accept|decline|arrived|complete}"
+  - "WebSocket: ride status + other party's location"
+data_model:
+  - "drivers: id, status, vehicle; live location in an in-memory geo index (Redis GEO, by geohash/H3 cell)"
+  - "rides: id, rider_id, driver_id, status, pickup, dropoff, fare, version"
+  - "location history: append to Kafka → S3 for trip records"
+steps:
+  - phase: requirements
+    title: "Request, match, track, complete"
+    say: "Estimate and request a ride, match to a nearby available driver who accepts, share live locations, and complete the trip. The hard parts: a firehose of driver locations, fast matching, and never double-booking a driver."
+    points: ["Request / match / track / complete", "Location firehose", "No double-booking"]
+  - phase: estimation
+    title: "A million location updates a second"
+    say: "Five million drivers sending a location every few seconds is over a million updates a second, but rides are only hundreds a second. So the location path must be in-memory and keep only the latest point, while rides are a normal transactional workload."
+    points: ["~1.2M location updates/s", "~250 rides/s", "Latest location only"]
+  - phase: api
+    title: "Rides plus a live channel"
+    say: "REST for estimates, requests and ride state changes; drivers post locations every few seconds; and both apps keep a WebSocket for ride status and the other party's location."
+    points: ["REST ride lifecycle", "Location pings", "WebSocket for live updates"]
+  - phase: data_model
+    title: "Live geo index, durable rides"
+    say: "Driver locations live in an in-memory geo index keyed by cell, overwritten on each update. Rides are durable rows with a status state machine and a version. Location history streams to cold storage."
+    points: ["In-memory geo index", "Ride state machine", "History to S3"]
+  - phase: high_level
+    title: "Location service, matching service, ride service"
+    say: "Driver pings go through a location service into Redis GEO and Kafka. A ride request goes to the matching service, which queries nearby available drivers, locks one, and offers the ride. The ride service owns ride state in Postgres. WebSocket gateways push status and locations to both apps."
+    points: ["Location → Redis GEO", "Matching with driver lock", "Ride service + WebSocket gateways"]
+    reveal: [apps, lb, location_svc, geo, loc_stream, ride_svc, rides_db, dispatcher, ws]
+  - phase: deep_dive
+    title: "Location at scale, matching, double-booking"
+    say: "Deep dives: handling a million location updates a second, finding and offering to the best driver, and never assigning a driver twice."
+    points: ["Sharded in-memory geo", "Ranked offers with timeouts", "Atomic driver lock"]
+  - phase: tradeoffs
+    title: "Wrap up"
+    say: "In-memory locations are lost on a crash, but drivers resend in seconds. Offering one driver at a time is slower but avoids double acceptance. And the geo index is sharded by region, so cross-border trips need care."
+    points: ["Ephemeral locations", "Sequential offers", "Regional sharding"]
+deep_dives:
+  - id: location-firehose
+    title: "A million location updates a second"
+    question: "Five million drivers send their location every four seconds. Where do you store it so matching can query nearby drivers?"
+    asks: ["How do you track driver locations?", "How do you find nearby drivers?", "Geohash or quadtree for drivers?"]
+    answer: "Only the latest location matters, so keep it in memory, not a database: Redis GEO or an in-memory index keyed by geohash or H3 cells, sharded by city or region so each shard handles its own drivers. Each update overwrites the driver's entry. Nearby search looks up the rider's cell and its neighbors. Updates are also published to Kafka for trip history and analytics, off the hot path."
+    points: ["Latest location only, in memory", "Geohash / H3 cells", "Shard by region", "History via Kafka"]
+    options:
+      - { level: bad, idea: "UPDATE drivers SET lat, lng in Postgres per ping", why: "A million writes a second with index churn; the database melts." }
+      - { level: good, idea: "Cassandra with a geohash partition", why: "Handles the writes but nearby queries are awkward and slower." }
+      - { level: great, idea: "Sharded in-memory geo index (Redis GEO / H3), overwritten per ping", why: "Cheap writes and fast nearby lookups; history goes to a stream." }
+  - id: matching
+    title: "Matching a rider to a driver"
+    question: "A rider requests a ride. How do you pick a driver and make sure they actually accept?"
+    asks: ["How does driver matching work?", "What if the driver doesn't respond?"]
+    answer: "Query available drivers in nearby cells, rank them by ETA from a routing service, not straight-line distance, and offer the ride to the best one with a ten-second timeout. If they decline or time out, offer the next. The matching state lives in a durable workflow, so if a matching instance dies mid-way, it resumes rather than leaving the rider stuck."
+    points: ["Nearby available drivers", "Rank by ETA", "Offer one at a time with timeout", "Durable matching workflow"]
+    options:
+      - { level: bad, idea: "Offer to every nearby driver at once", why: "Several accept and all but one get a bad experience." }
+      - { level: good, idea: "Offer to the nearest by distance", why: "Nearest across a river can be twenty minutes away." }
+      - { level: great, idea: "Rank by ETA, offer sequentially with timeouts, in a durable workflow", why: "Good matches, one acceptance, and no stuck requests." }
+  - id: double-booking
+    title: "Never assigning a driver twice"
+    question: "Two riders' requests pick the same driver at the same moment. How do you prevent the driver from getting both?"
+    asks: ["How do you avoid double booking drivers?", "How do you lock a driver during matching?"]
+    answer: "Before offering, take an atomic lock on the driver, for example SET driver_lock:{id} ride_id NX with a TTL slightly longer than the offer timeout. Only one matching flow can hold it; the other skips that driver. On accept, the ride service sets the driver's status to on_trip with a conditional update on the driver's version; on decline or timeout, the lock expires or is released."
+    points: ["SET NX lock with TTL", "Other flows skip locked drivers", "Conditional status update on accept"]
+    options:
+      - { level: bad, idea: "Check the driver is available, then offer", why: "Two flows both see 'available'." }
+      - { level: good, idea: "Lock the driver row in the database", why: "Correct but adds a database transaction to every offer attempt." }
+      - { level: great, idea: "Redis SET NX lock with TTL, then a conditional status update on accept", why: "Fast, self-expiring, and the source of truth stays consistent." }
+rubric:
+  requirements: ["Request / match / track / complete", "Location firehose", "No double-booking"]
+  estimation: ["~1.2M location updates/s", "~250 rides/s", "Latest location only"]
+  api: ["REST ride lifecycle", "Location pings", "WebSocket for live updates"]
+  data_model: ["In-memory geo index", "Ride state machine", "History to S3"]
+  high_level: ["Location → Redis GEO", "Matching with driver lock", "Ride service + WebSocket gateways"]
+  deep_dive: ["Sharded in-memory geo", "Ranked offers with timeouts", "Atomic driver lock"]
+  tradeoffs: ["Ephemeral locations", "Sequential offers", "Regional sharding"]
+pitfalls:
+  - "Writing every location ping to the primary database."
+  - "Matching by straight-line distance only."
+  - "Broadcasting a ride to many drivers at once."
+  - "No lock on the driver during the offer."
+levels:
+  mid: "Store locations, find nearby drivers, assign a ride."
+  senior: "In-memory geo index sharded by region, sequential offers with timeouts, atomic driver locks, WebSockets for live location."
+  staff: "ETA-based ranking, surge and supply positioning, durable matching workflows, and regional failover."
+reference:
+  blocks:
+    - ["apps", "client", 0, 0, {"label": "Rider + driver apps", "rps": 60000, "readRatio": 0.1}]
+    - ["lb", "load_balancer", 260, 0, {"label": "Edge LB", "tech": "Envoy"}]
+    - ["location_svc","service",520,0,{"label":"Location service","tech":"Go service","note":"Driver pings → geo index","replicas":45}]
+    - ["geo", "cache", 780, 0, {"label": "Live driver locations", "tech": "Redis GEO, sharded by city", "hitRate": 1}]
+    - ["loc_stream", "queue", 780, 150, {"label": "driver-locations", "tech": "Kafka, key = driver_id"}]
+    - ["ride_svc","service",520,150,{"label":"Ride + matching service","tech":"Go + Temporal workflows","note":"Requests, offers, driver locks, ride state","replicas":50}]
+    - ["rides_db","database",780,300,{"label":"Rides DB","tech":"Postgres, sharded by city","replicas":27}]
+    - ["dispatcher","worker",1040,0,{"label":"Live update dispatcher","tech":"Go consumer","note":"Sends locations + status to the trip's two apps","replicas":90}]
+    - ["ws","service",520,300,{"label":"WebSocket gateways","tech":"Go, ~50k sockets per box","note":"Hold rider and driver connections","replicas":50}]
+  arrows:
+    - ["apps", "lb", "HTTPS + WSS"]
+    - ["lb", "location_svc", "writes", "POST /drivers/location"]
+    - ["lb", "ride_svc", "rides, estimates, accept"]
+    - ["lb", "ws", "reads", "WSS connect"]
+    - ["location_svc", "geo", "GEOADD driver location"]
+    - ["location_svc", "loc_stream", "writes", "publish ping"]
+    - ["ride_svc", "geo", "reads", "GEOSEARCH nearby drivers"]
+    - ["ride_svc", "rides_db", "ride state + driver status"]
+    - ["loc_stream", "dispatcher", "consumer group"]
+    - ["dispatcher", "ws", "push", "location + status to trip participants"]
+# How to defend each block when the interviewer points at it.
+defend:
+  lb: {"why": "Routes location pings, ride calls and WebSocket connections to separately scaled services.", "alternatives": ["AWS ALB plus NLB for sockets."], "questions": [{"q": "Why separate the location path?", "a": "It's a million tiny writes a second; isolating it means a location surge can't slow down ride requests."}]}
+  location_svc: {"why": "Validates pings, overwrites the driver's live location and publishes it.", "alternatives": [], "questions": [{"q": "Do you write every ping to a database?", "a": "No, only the latest goes to the in-memory index; the stream keeps history for trips and analytics."}]}
+  geo: {"why": "Latest driver locations in memory with geo search, sharded by city.", "alternatives": ["An in-house H3-indexed service like Uber's; Redis with geohash sets."], "questions": [{"q": "A Redis shard dies?", "a": "Drivers resend every few seconds, so a replacement repopulates within one ping interval."}]}
+  loc_stream: {"why": "Every ping, durable, for trip routes, ETAs and analytics, without slowing the live path.", "alternatives": ["Kinesis."], "questions": [{"q": "Why keyed by driver?", "a": "Each driver's pings stay in order, which the dispatcher and route reconstruction need."}]}
+  ride_svc: {"why": "Owns ride requests, matching workflows, driver locks and the ride state machine.", "alternatives": [], "questions": [{"q": "A matching instance crashes mid-offer?", "a": "The Temporal workflow resumes on another worker from its last step, so the rider isn't left waiting."}]}
+  rides_db: {"why": "Rides need transactions and a reliable history for payments and disputes.", "alternatives": ["DynamoDB."], "questions": [{"q": "Why shard by city?", "a": "Rides almost never span cities, so all of a ride's data and its drivers stay on one shard."}]}
+  dispatcher: {"why": "Forwards a driver's pings to the rider on their trip, and status changes to both apps.", "alternatives": [], "questions": [{"q": "How does it know who to send to?", "a": "A Redis map from driver to active ride and the gateway each participant is connected to."}]}
+  ws: {"why": "Hold the live connections for riders and drivers and push updates.", "alternatives": ["Server-sent events plus HTTP for driver pings."], "questions": [{"q": "A gateway dies during a trip?", "a": "The app reconnects to another gateway and fetches the current ride state, then resumes live updates."}]}

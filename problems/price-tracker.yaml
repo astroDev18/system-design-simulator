@@ -1,0 +1,145 @@
+id: price-tracker
+title: "Price tracking and alerts (CamelCamelCamel)"
+difficulty: medium
+tags: ["crawling", "notifications"]
+names: ["camelcamelcamel", "price tracker", "honey", "keepa", "price drop alerts"]
+keywords: ["price", "prices", "price drop", "alert", "alerts", "track", "products", "amazon", "history", "notify"]
+prompt: "Design a service that tracks product prices on large retail sites, shows price history charts, and emails users when a product drops below their target price."
+patterns: ["pattern-long-running-tasks", "tech-kafka", "concept-indexing"]
+core_entities:
+  - "Product: retailer URL/id, current price"
+  - "Price point: product, price, time"
+  - "Watch: user, product, target price"
+requirements:
+  functional:
+    - "Track a product and set a target price."
+    - "Show price history charts."
+    - "Notify users when the price drops below their target."
+  non_functional:
+    - "Alerts within ~an hour of a drop (sooner for popular products)."
+    - "Don't overload retailer sites; respect rate limits."
+    - "Never send duplicate alerts for the same drop."
+    - "Price history is read-heavy."
+  out_of_scope:
+    - "Coupon codes, browser extension internals (mention it can report prices)."
+estimates:
+  - { label: "Products", value: "~50M tracked products; ~10M with active watches" }
+  - { label: "Checks", value: "Popular every ~15 min, the long tail daily ≈ ~2k fetches/s" }
+  - { label: "History", value: "50M × a few points/day × years: billions of rows, a time-series store" }
+api:
+  - "POST /watches {product_url, target_price}"
+  - "GET /products/{id}/history?range"
+  - "DELETE /watches/{id}"
+data_model:
+  - "products: id, retailer, retailer_item_id, current_price, last_checked, priority"
+  - "price_history: (product_id, ts) → price (time-series, TimescaleDB)"
+  - "watches: id, user_id, product_id, target_price, last_alerted_price; index (product_id, target_price)"
+steps:
+  - phase: requirements
+    title: "Track, chart, alert"
+    say: "Users track products with a target price, see price history, and get an alert when the price drops below it. Constraints: be polite to retailers, never send duplicate alerts, and history charts are read-heavy."
+    points: ["Track / chart / alert", "Polite crawling", "No duplicate alerts"]
+  - phase: estimation
+    title: "Prioritized crawling"
+    say: "Fifty million products can't all be checked often. Checking popular ones every fifteen minutes and the tail daily is a couple of thousand fetches a second. History is billions of points, so a time-series store."
+    points: ["~2k fetches/s", "Prioritize by watchers", "Billions of points"]
+  - phase: api
+    title: "Watches and history"
+    say: "Create and delete watches with a target price; read history over a range. Alerts are emails, not an API."
+    points: ["POST /watches", "GET history", "Email alerts"]
+  - phase: data_model
+    title: "Products, time series, watches"
+    say: "Products with a current price and crawl priority, a time-series table of price points, and watches indexed by product and target price so a price change can find triggered watches with one range query."
+    points: ["Crawl priority", "Time-series history", "Index (product, target)"]
+  - phase: high_level
+    title: "Scheduler, crawlers, change pipeline"
+    say: "A scheduler picks products due for a check by priority and queues them. Crawlers fetch pages or retailer APIs, rate limited per retailer, and emit price changes to Kafka. A consumer appends history and, on a drop, finds watches whose target is now met and sends alerts through an email provider."
+    points: ["Priority scheduler", "Rate-limited crawlers", "Price-change events → alerts"]
+    reveal: [users, lb, api, cache, db, scheduler, crawlers, changes, alerter, email]
+  - phase: deep_dive
+    title: "Crawl budget, matching watches, no duplicate alerts"
+    say: "Deep dives: deciding what to check when, finding triggered watches fast, and sending each alert once."
+    points: ["Priority by watchers + volatility", "Range query on target price", "last_alerted_price"]
+  - phase: tradeoffs
+    title: "Wrap up"
+    say: "Prioritized crawling means rarely watched products alert later. Scraping is fragile, so retailer APIs or user-reported prices from a browser extension help. And alert dedupe trades re-alerting on every bounce for fewer, clearer emails."
+    points: ["Freshness by popularity", "Scraping fragility", "Alert once per drop"]
+deep_dives:
+  - id: crawl-budget
+    title: "Deciding what to check and when"
+    question: "You can't check fifty million prices every minute. How do you decide what to check?"
+    asks: ["How do you schedule price checks?", "How do you avoid getting blocked by Amazon?", "How often do you crawl each product?"]
+    answer: "Give each product a priority from how many people watch it, how close the current price is to their targets, and how often its price has changed recently; that sets its next check time. A scheduler pulls products due soonest into a queue. Crawlers respect a per-retailer rate limit with token buckets, use official APIs where possible, and back off on errors. A browser extension can also report prices users see, for free freshness."
+    points: ["Priority from watchers, closeness, volatility", "Next-check time", "Per-retailer token bucket", "APIs + extension reports"]
+    options:
+      - { level: bad, idea: "Check everything on a fixed loop", why: "The tail wastes the budget and popular items go stale." }
+      - { level: good, idea: "Popular products more often", why: "Better, but ignores volatility and how close targets are." }
+      - { level: great, idea: "Priority score sets next-check time, rate limited per retailer", why: "Budget goes where alerts are likely, and retailers aren't hammered." }
+  - id: match-watches
+    title: "Finding triggered watches"
+    question: "A product's price drops. How do you find which of its thousands of watchers to alert?"
+    asks: ["How do you match price drops to user alerts?", "How do you evaluate alerts efficiently?"]
+    answer: "Watches are indexed by product and target price. When a new price arrives, one range query finds watches for that product with target price at or above the new price and not already alerted at this level. That's a single indexed scan, not a check of every watch. The results go to a notification queue."
+    points: ["Index (product_id, target_price)", "Range query target ≥ new price", "Queue the notifications"]
+    options:
+      - { level: bad, idea: "Scan all watches periodically", why: "Millions of rows checked for a handful of matches." }
+      - { level: good, idea: "Load all watches for the product and filter in code", why: "Fine for most, slow for products with huge watcher counts." }
+      - { level: great, idea: "Indexed range query on target price", why: "Touches only the watches that actually trigger." }
+  - id: dedupe-alerts
+    title: "Sending each alert once"
+    question: "The price drops, bounces up, and drops again. How do you avoid spamming users or sending duplicates?"
+    asks: ["How do you avoid duplicate notifications?", "What if the price keeps changing?"]
+    answer: "Each watch stores the price we last alerted at. Alert only if the new price is below the target and lower than last_alerted_price, then update it in the same step as enqueueing the notification, using the watch id and price as an idempotency key with the email provider. Retries of the pipeline then can't send twice, and small bounces around the same level don't re-alert."
+    points: ["last_alerted_price per watch", "Conditional update + enqueue together", "Idempotency key watch+price"]
+    options:
+      - { level: bad, idea: "Alert whenever price < target", why: "Every crawl below target sends another email." }
+      - { level: good, idea: "Alert once, then disable the watch", why: "No spam, but misses a further, bigger drop." }
+      - { level: great, idea: "Track last alerted price; alert only on a new low below target, idempotently", why: "One alert per meaningful drop and safe retries." }
+rubric:
+  requirements: ["Track / chart / alert", "Polite crawling", "No duplicate alerts"]
+  estimation: ["~2k fetches/s", "Prioritize by watchers", "Billions of points"]
+  api: ["POST /watches", "GET history", "Email alerts"]
+  data_model: ["Crawl priority", "Time-series history", "Index (product, target)"]
+  high_level: ["Priority scheduler", "Rate-limited crawlers", "Price-change events → alerts"]
+  deep_dive: ["Priority by watchers + volatility", "Range query on target price", "last_alerted_price"]
+  tradeoffs: ["Freshness by popularity", "Scraping fragility", "Alert once per drop"]
+pitfalls:
+  - "Crawling everything on a fixed loop."
+  - "Scanning every watch on each price change."
+  - "Alerting on every crawl below target."
+levels:
+  mid: "Crawl prices, store history, send alerts when below target."
+  senior: "Priority-based crawl scheduling with per-retailer limits, indexed watch matching, deduplicated alerts."
+  staff: "Anti-bot handling and legality, extension-sourced prices, and history storage downsampling."
+reference:
+  blocks:
+    - ["users", "client", 0, 0, {"label": "Users", "rps": 3000, "readRatio": 0.95}]
+    - ["lb", "load_balancer", 260, 0, {"label": "API LB (L7)", "tech": "AWS ALB"}]
+    - ["api","service",520,0,{"label":"Watch + history service","tech":"Go service","replicas":5}]
+    - ["cache", "cache", 780, 0, {"label": "Chart cache", "tech": "Redis", "hitRate": 0.85}]
+    - ["db","database",1040,0,{"label":"Products, history, watches","tech":"Postgres + TimescaleDB","replicas":2}]
+    - ["scheduler", "client", 0, 150, {"label": "Crawl scheduler", "rps": 2000, "readRatio": 0}]
+    - ["crawlers","worker",260,150,{"label":"Crawlers","tech":"Go workers + proxy pool","note":"Per-retailer token buckets","replicas":7}]
+    - ["changes", "queue", 520, 150, {"label": "price-changes", "tech": "Kafka, key = product_id"}]
+    - ["alerter","worker",780,150,{"label":"Alert matcher","tech":"Go consumer","note":"Append history, match watches, dedupe","replicas":7}]
+    - ["email","service",1040,150,{"label":"Email provider","tech":"SES (external)","replicas":4}]
+  arrows:
+    - ["users", "lb", "HTTPS /watches, /history"]
+    - ["lb", "api", "/watches, /products"]
+    - ["api", "cache", "GET chart:{product}:{range}"]
+    - ["api", "db", "watches, history reads"]
+    - ["scheduler", "crawlers", "product due for check"]
+    - ["crawlers", "changes", "price observed"]
+    - ["changes", "alerter", "consumer group"]
+    - ["alerter", "db", "append price, range-query watches"]
+    - ["alerter", "email", "send alert (idempotency key)"]
+# How to defend each block when the interviewer points at it.
+defend:
+  lb: {"why": "One entry for the web app and API.", "alternatives": ["Envoy."], "questions": [{"q": "Do crawlers use it?", "a": "No, crawlers run as workers and talk to retailers and Kafka directly."}]}
+  api: {"why": "Creates watches and serves price history charts.", "alternatives": [], "questions": [{"q": "Charts over five years?", "a": "Downsampled: hourly for recent weeks, daily beyond, using continuous aggregates."}]}
+  cache: {"why": "Popular products' charts are viewed often and change rarely.", "alternatives": [], "questions": [{"q": "When is it invalidated?", "a": "On a price change for that product, or a short TTL."}]}
+  db: {"why": "TimescaleDB for price history plus normal Postgres tables for products and watches, one system.", "alternatives": ["Cassandra or ClickHouse for history at larger scale."], "questions": [{"q": "History grows forever?", "a": "Compress old chunks and downsample, keeping daily points for years."}]}
+  crawlers: {"why": "Fetch prices via APIs or pages, rate limited per retailer, emit observations.", "alternatives": [], "questions": [{"q": "The page layout changes and parsing breaks?", "a": "Parsers per retailer are versioned, failures alert us, and we fall back to the retailer's API or extension reports."}]}
+  changes: {"why": "Price observations decoupled from history writes and alerting.", "alternatives": ["SQS."], "questions": [{"q": "Unchanged prices?", "a": "Crawlers only emit when the price differs from the current one, plus a periodic heartbeat point."}]}
+  alerter: {"why": "Appends history, finds triggered watches with a range query, and enqueues deduplicated alerts.", "alternatives": [], "questions": [{"q": "Popular product with a million watchers drops?", "a": "Page through matching watches in batches and enqueue notifications; email sending is the slow part, done by the provider."}]}
+  email: {"why": "Delivery, bounces and spam reputation are handled by a provider.", "alternatives": ["SendGrid."], "questions": [{"q": "Push notifications too?", "a": "Same pipeline with APNs/FCM as another channel."}]}

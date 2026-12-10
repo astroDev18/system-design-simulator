@@ -1,0 +1,144 @@
+id: post-search
+title: "Post search (Facebook / Twitter search)"
+difficulty: hard
+tags: ["search", "indexing"]
+names: ["facebook post search", "twitter search", "post search", "tweet search"]
+keywords: ["search", "posts", "keyword", "keywords", "index", "inverted index", "likes", "recent", "results"]
+prompt: "Design search over social posts: users search by keyword and get matching posts sorted by recency or by likes, including posts made seconds ago."
+patterns: ["tech-elasticsearch", "concept-indexing", "pattern-scaling-writes"]
+core_entities:
+  - "Post: id, author, text, created_at, like count"
+  - "Inverted index: term → posting list of post ids"
+  - "Like event"
+requirements:
+  functional:
+    - "Create posts and like posts."
+    - "Search posts by keyword."
+    - "Sort results by recency or by like count."
+  non_functional:
+    - "New posts searchable within seconds."
+    - "Search under ~500 ms."
+    - "Huge write volume of posts and likes."
+    - "Results can be slightly stale on like counts."
+  out_of_scope:
+    - "Personalization, fuzzy matching and typo correction (mention), privacy filtering details (mention)."
+estimates:
+  - { label: "Posts", value: "~1B posts/day ≈ 10k/s; ~3T posts total" }
+  - { label: "Likes", value: "~10B likes/day ≈ 100k/s" }
+  - { label: "Searches", value: "~100k searches/s at peak" }
+api:
+  - "POST /posts"
+  - "POST /posts/{id}/like"
+  - "GET /search?q&sort=recent|likes&cursor"
+data_model:
+  - "posts in a primary store (sharded by post id)"
+  - "inverted index: term → posting list (post id, created_at, like bucket), sharded by term or time"
+  - "like counts updated in the index in batches"
+steps:
+  - phase: requirements
+    title: "Search posts fast and fresh"
+    say: "Search posts by keyword, sorted by recency or likes, with new posts searchable within seconds. The twist is enormous write volume: posts and especially likes change the index constantly."
+    points: ["Keyword search", "Recency or likes", "Fresh within seconds"]
+  - phase: estimation
+    title: "Likes are the write problem"
+    say: "Ten thousand posts a second is manageable for indexing, but a hundred thousand likes a second would be crushing if each one updated the index. Searches run around a hundred thousand a second too."
+    points: ["~10k posts/s", "~100k likes/s", "~100k searches/s"]
+  - phase: api
+    title: "Posts, likes, search"
+    say: "Create and like posts, and search with a sort mode and a cursor. Search returns post ids hydrated from the post store."
+    points: ["POST post / like", "GET /search", "Cursor"]
+  - phase: data_model
+    title: "Inverted index"
+    say: "An inverted index maps each term to a posting list of post ids, with created time and a like-count bucket. The posts themselves live in the primary store."
+    points: ["Term → posting list", "Recency and like ordering", "Primary store separate"]
+  - phase: high_level
+    title: "Ingest pipeline into a sharded index"
+    say: "Post and like events go to Kafka. Indexers tokenize posts and append them to the inverted index; like counts are aggregated and applied in batches. A search service fans the query out to index shards, merges the top results, and hydrates them from a post cache."
+    points: ["Events via Kafka", "Batch like updates", "Scatter-gather search"]
+    reveal: [users, lb, search_svc, post_svc, index, post_cache, posts_db, events, indexers]
+  - phase: deep_dive
+    title: "Indexing, likes and sharding"
+    say: "Deep dives: the inverted index and freshness, handling the like firehose, and sharding the index."
+    points: ["Append to posting lists", "Batch and bucket likes", "Shard by time, then term"]
+  - phase: tradeoffs
+    title: "Wrap up"
+    say: "Batched like updates make like sorting slightly stale. Time-based sharding makes recent searches cheap but old searches fan out more. And search is eventually consistent with the post store."
+    points: ["Stale like counts", "Time sharding", "Eventual consistency"]
+deep_dives:
+  - id: inverted-index
+    title: "Inverted index and freshness"
+    question: "How do you make a post searchable seconds after it's created?"
+    asks: ["How does an inverted index work?", "How do you index new posts quickly?"]
+    answer: "Indexers consume post events from Kafka, tokenize the text, and append the post id to each term's posting list. Recent postings live in an in-memory segment that's searchable immediately and flushed to disk periodically, like Lucene's near-real-time segments. Because posting lists are ordered by time, a 'recent' search just reads the head of each term's list and intersects."
+    points: ["Tokenize + append to posting lists", "In-memory recent segment", "Time-ordered lists for recency"]
+    options:
+      - { level: bad, idea: "LIKE '%term%' over the posts table", why: "Scans trillions of rows." }
+      - { level: good, idea: "Nightly batch rebuild of the index", why: "Fast queries but hours stale." }
+      - { level: great, idea: "Streaming indexing into near-real-time segments", why: "Searchable in seconds and fast to query." }
+  - id: likes
+    title: "Sorting by likes with a like firehose"
+    question: "Likes arrive at a hundred thousand a second. How do you sort search results by likes without updating the index constantly?"
+    asks: ["How do you handle frequent like updates in search?", "How do you rank by popularity?"]
+    answer: "Don't update the index per like. Aggregate likes in the stream per post per minute, and only update the index when a post crosses a bucket boundary, like 10, 100, 1,000 likes, since ranking only needs the order of magnitude. At query time, fetch more candidates than needed by bucket, then rerank the top ones with exact counts from a like-count cache."
+    points: ["Aggregate likes in the stream", "Update index only on bucket changes", "Rerank top candidates with exact counts"]
+    options:
+      - { level: bad, idea: "Update the index document on every like", why: "A hundred thousand index writes a second." }
+      - { level: good, idea: "Update like counts in the index every few minutes", why: "Fewer writes, still heavy for popular posts." }
+      - { level: great, idea: "Bucketed counts in the index, exact rerank at query time", why: "Rare index writes and accurate top results." }
+  - id: sharding
+    title: "Sharding the index"
+    question: "Trillions of posts won't fit on one machine. How do you shard the index, and how does a query work across shards?"
+    asks: ["How do you shard a search index?", "Shard by term or by document?"]
+    answer: "Shard primarily by time, so recent posts, which are most searched, sit on a small set of hot shards, and old shards are cold and can live on cheaper storage. Within a time range, shard by post id so each shard has a full mini-index. A query goes to the relevant time shards, each returns its top results, and the search service merges them. For recency, it can stop once it has enough recent results."
+    points: ["Time-based tiers", "Document sharding within a tier", "Scatter-gather with early stop"]
+    options:
+      - { level: bad, idea: "Shard by term", why: "Popular terms make hot shards and multi-term queries cross shards." }
+      - { level: good, idea: "Shard by post id only", why: "Even load, but every query hits every shard." }
+      - { level: great, idea: "Time tiers, then by post id, with early termination", why: "Recent queries touch few shards and old data is cheap." }
+rubric:
+  requirements: ["Keyword search", "Recency or likes", "Fresh within seconds"]
+  estimation: ["~10k posts/s", "~100k likes/s", "~100k searches/s"]
+  api: ["POST post / like", "GET /search", "Cursor"]
+  data_model: ["Term → posting list", "Recency and like ordering", "Primary store separate"]
+  high_level: ["Events via Kafka", "Batch like updates", "Scatter-gather search"]
+  deep_dive: ["Append to posting lists", "Batch and bucket likes", "Shard by time, then term"]
+  tradeoffs: ["Stale like counts", "Time sharding", "Eventual consistency"]
+pitfalls:
+  - "Updating the index on every like."
+  - "Database LIKE queries for search."
+  - "Every query fanning out to every shard."
+levels:
+  mid: "Index posts in a search engine and query it."
+  senior: "Streaming indexing for freshness, batched like updates, time-tiered sharding with scatter-gather."
+  staff: "Ranking models, query caching for trending terms, and privacy filtering at query time."
+reference:
+  blocks:
+    - ["users", "client", 0, 0, {"label": "Users", "rps": 40000, "readRatio": 0.7}]
+    - ["lb", "load_balancer", 260, 0, {"label": "API LB (L7)", "tech": "Envoy"}]
+    - ["search_svc","service",520,0,{"label":"Search service","tech":"Go, scatter-gather + rerank","replicas":47}]
+    - ["post_svc","service",520,150,{"label":"Post + like service","tech":"Go service","replicas":21}]
+    - ["index","database",1300,0,{"label":"Search index","tech":"Elasticsearch, time-tiered shards","replicas":13}]
+    - ["post_cache", "cache", 780, 0, {"label": "Post + like cache", "tech": "Redis", "hitRate": 0.9}]
+    - ["posts_db","database",780,150,{"label":"Post store","tech":"Cassandra, key = post_id","replicas":11}]
+    - ["events", "queue", 780, 300, {"label": "post-and-like-events", "tech": "Kafka"}]
+    - ["indexers","worker",1040,0,{"label":"Indexers","tech":"Flink","note":"Tokenize posts, aggregate likes into buckets","replicas":37}]
+  arrows:
+    - ["users", "lb", "HTTPS"]
+    - ["lb", "search_svc", "reads", "GET /search"]
+    - ["lb", "post_svc", "writes", "POST posts, likes"]
+    - ["search_svc", "index", "query time-tier shards"]
+    - ["search_svc", "post_cache", "hydrate + exact like counts"]
+    - ["post_svc", "posts_db", "insert post, like"]
+    - ["post_svc", "events", "publish post / like"]
+    - ["events", "indexers", "consumer group"]
+    - ["indexers", "index", "append postings, bucket updates"]
+# How to defend each block when the interviewer points at it.
+defend:
+  lb: {"why": "Routes searches and writes to separately scaled services.", "alternatives": ["AWS ALB."], "questions": [{"q": "Why split search from writes?", "a": "Search is read-heavy and latency-sensitive; writes are a firehose. Separate services scale independently."}]}
+  search_svc: {"why": "Fans queries out to the relevant shards, merges, reranks and hydrates.", "alternatives": [], "questions": [{"q": "A shard is slow?", "a": "Set a deadline and return results from shards that answered, marking them partial."}]}
+  post_svc: {"why": "Writes posts and likes and publishes events for indexing.", "alternatives": [], "questions": [{"q": "Is a like written to the database every time?", "a": "Yes, as a durable record; the index gets only batched bucket changes."}]}
+  index: {"why": "Inverted index with time-tiered shards for fast, fresh search.", "alternatives": ["A custom index like Twitter's Earlybird."], "questions": [{"q": "How long until a post is searchable?", "a": "A few seconds: Kafka plus the indexer plus the near-real-time refresh interval."}]}
+  post_cache: {"why": "Hydrates result ids into posts and gives exact like counts for reranking.", "alternatives": [], "questions": [{"q": "Like count in the cache drifts?", "a": "It's incremented from the like stream and refreshed from the store periodically."}]}
+  posts_db: {"why": "The durable store of posts and likes, the source of truth to rebuild the index.", "alternatives": ["DynamoDB."], "questions": [{"q": "Why not search the post store?", "a": "It's built for key lookups, not term search."}]}
+  events: {"why": "Post and like events decouple writes from indexing.", "alternatives": ["Kinesis."], "questions": [{"q": "Index needs a rebuild?", "a": "Replay from Kafka retention or reprocess from the post store."}]}
+  indexers: {"why": "Tokenize new posts into postings and aggregate likes, writing bucket changes only.", "alternatives": [], "questions": [{"q": "Why Flink?", "a": "It keeps per-post like counts in state and emits only when a bucket boundary is crossed."}]}

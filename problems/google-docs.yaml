@@ -1,0 +1,145 @@
+id: google-docs
+title: "Collaborative document editing (Google Docs)"
+difficulty: hard
+tags: ["real-time", "consistency"]
+names: ["google docs", "notion", "confluence", "collaborative editor", "figma"]
+keywords: ["document", "documents", "editing", "collaborative", "concurrent", "cursor", "cursors", "edits", "real-time", "ot", "crdt"]
+prompt: "Design a collaborative document editor where several people edit the same document at once and see each other's changes and cursors in real time."
+patterns: ["pattern-real-time-updates", "concept-replication", "concept-cap"]
+core_entities:
+  - "Document: id, owner, current version, snapshot"
+  - "Operation: insert/delete at a position, author, base version"
+  - "Session: a user connected to a document, with cursor position"
+requirements:
+  functional:
+    - "Create and open documents."
+    - "Several users edit the same document at the same time."
+    - "See others' edits and cursors live."
+    - "Edits are saved; the document survives disconnects."
+  non_functional:
+    - "Edits appear for others within ~100–200 ms."
+    - "All users converge to the same document."
+    - "No edit is lost, including offline edits merged later."
+    - "Most documents have a handful of editors; a few have ~100."
+  out_of_scope:
+    - "Rich media embedding, comments and suggestions (mention), permissions details."
+estimates:
+  - { label: "Documents", value: "~1B documents, mostly idle" }
+  - { label: "Active", value: "~10M open at once, usually 1–5 editors each" }
+  - { label: "Ops", value: "Typing ~5 ops/s per editor → ~50M ops/s total, but only ~a few per doc per second" }
+api:
+  - "GET /docs/{id} → snapshot + version"
+  - "WebSocket /docs/{id}: send {op, base_version}; receive transformed ops, cursors"
+  - "POST /docs"
+data_model:
+  - "documents: id, owner_id, snapshot_key, snapshot_version"
+  - "operations: doc_id, version (PK), op, author_id — append-only log"
+  - "Snapshots in S3 every N ops; current state in the document server's memory"
+steps:
+  - phase: requirements
+    title: "Edit together, converge"
+    say: "Open a document, edit at the same time as others, see edits and cursors live, and never lose work. The core requirement is convergence: everyone ends up with the same text no matter the order edits arrive."
+    points: ["Concurrent editing", "Live edits + cursors", "Convergence, no lost edits"]
+  - phase: estimation
+    title: "Many docs, few editors each"
+    say: "Millions of open documents but typically a few editors each, with a few operations per second per document. So the challenge isn't throughput; it's ordering and merging concurrent edits within one document."
+    points: ["~10M open docs", "Few editors per doc", "Ordering, not throughput"]
+  - phase: api
+    title: "Snapshot then a socket"
+    say: "Load the latest snapshot and its version over HTTP, then open a WebSocket to the document. Each edit is sent as an operation with the version it was based on; the server replies with transformed operations from others."
+    points: ["Snapshot + version", "WebSocket per doc", "Ops with base version"]
+  - phase: data_model
+    title: "An operation log plus snapshots"
+    say: "Each document has an append-only operation log with increasing versions, and periodic snapshots. The current state lives in memory on the server that owns the document."
+    points: ["Append-only op log", "Snapshots every N ops", "In-memory current state"]
+  - phase: high_level
+    title: "One owner server per document"
+    say: "Clients connect through a WebSocket gateway, routed so all editors of a document reach the same document server, chosen by consistent hashing on document id. That server orders operations, transforms them, appends to the log, and broadcasts to the other editors. Snapshots go to S3; metadata to Postgres."
+    points: ["Route by doc id", "Single owner orders ops", "Log + snapshots"]
+    reveal: [editors, lb, ws, doc_svc, coord, oplog, broadcast, snapshots, snapshotter]
+  - phase: deep_dive
+    title: "OT vs CRDT, routing, and offline"
+    say: "Deep dives: how concurrent edits merge, routing everyone to one owner, and offline edits."
+    points: ["Operational transform", "Consistent hashing + failover", "Rebase on reconnect"]
+  - phase: tradeoffs
+    title: "Wrap up"
+    say: "A single owner per document makes ordering simple but means a brief pause on failover. OT needs a central server; CRDTs don't, but cost more memory. And snapshots trade storage for fast loads."
+    points: ["Single owner simplicity", "OT vs CRDT", "Snapshots for load speed"]
+deep_dives:
+  - id: merge
+    title: "Merging concurrent edits"
+    question: "Two people type at the same position at the same time. How do both end up with the same text?"
+    asks: ["What's operational transformation?", "OT or CRDT?", "How do you resolve editing conflicts?"]
+    answer: "With operational transformation: each client sends operations tagged with the version they were based on. The document server orders them; when an operation arrives based on an older version, the server transforms it against the operations that happened since, shifting positions so its intent is preserved, then applies and broadcasts it. Clients transform incoming operations against their own pending ones the same way, so everyone converges. CRDTs are the alternative: give every character a unique id so merges commute without a central server, at more memory cost."
+    points: ["Ops carry base version", "Server orders + transforms", "Clients transform against pending ops", "CRDT as the decentralized alternative"]
+    options:
+      - { level: bad, idea: "Last write wins on the whole document", why: "Concurrent typists overwrite each other." }
+      - { level: good, idea: "Lock paragraphs while someone edits them", why: "Avoids conflicts but blocks collaboration." }
+      - { level: great, idea: "OT with a central ordering server (or CRDTs)", why: "Everyone edits freely and the document always converges." }
+  - id: routing
+    title: "Getting all editors to one server"
+    question: "Editors of the same document connect to different gateways. How do their operations get ordered?"
+    asks: ["How do you route users to the same document server?", "What if the document server crashes?"]
+    answer: "Each document has exactly one owning document server, chosen by consistent hashing on the document id, with the assignment held in a coordination service like ZooKeeper. Gateways forward a document's operations to its owner. If the owner dies, the coordinator reassigns the document; the new owner loads the latest snapshot, replays the op log after it, and clients resend any unacknowledged operations."
+    points: ["One owner per doc via consistent hashing", "Coordinator holds assignments", "Failover: snapshot + replay", "Clients resend unacked ops"]
+    options:
+      - { level: bad, idea: "Any server applies ops for any document", why: "No single order, so documents diverge." }
+      - { level: good, idea: "Serialize through a database row lock per document", why: "Correct, but a database round trip on every keystroke." }
+      - { level: great, idea: "Single in-memory owner per document with coordinated failover", why: "Fast ordering, and recovery from the durable log." }
+  - id: offline
+    title: "Offline edits"
+    question: "I edit on a plane for an hour, then reconnect. How do my edits merge?"
+    asks: ["How does offline editing work?", "What happens when a user reconnects after editing offline?"]
+    answer: "The client keeps its local operations with the base version they started from. On reconnect it fetches the operations that happened since that version and transforms its pending operations against them, the same OT step as live editing, just with a longer gap, then sends them. Large divergence still converges, though intent can be surprising, so the history view lets people review."
+    points: ["Queue local ops with base version", "Fetch missed ops", "Transform and send", "History for review"]
+    options:
+      - { level: bad, idea: "Block editing offline", why: "Bad experience on flaky connections." }
+      - { level: good, idea: "Upload the offline copy and replace the document", why: "Wipes everyone else's edits." }
+      - { level: great, idea: "Rebase queued ops with OT on reconnect", why: "Offline edits merge like delayed live ones." }
+rubric:
+  requirements: ["Concurrent editing", "Live edits + cursors", "Convergence, no lost edits"]
+  estimation: ["~10M open docs", "Few editors per doc", "Ordering, not throughput"]
+  api: ["Snapshot + version", "WebSocket per doc", "Ops with base version"]
+  data_model: ["Append-only op log", "Snapshots every N ops", "In-memory current state"]
+  high_level: ["Route by doc id", "Single owner orders ops", "Log + snapshots"]
+  deep_dive: ["Operational transform", "Consistent hashing + failover", "Rebase on reconnect"]
+  tradeoffs: ["Single owner simplicity", "OT vs CRDT", "Snapshots for load speed"]
+pitfalls:
+  - "Last-write-wins on document content."
+  - "No single place that orders a document's operations."
+  - "Saving every keystroke as a full document write."
+levels:
+  mid: "Real-time sync over WebSockets with some conflict handling."
+  senior: "OT or CRDT explained correctly, single owner per document with routing, op log plus snapshots."
+  staff: "Failover of document owners, offline rebasing, and very large documents or many editors."
+reference:
+  blocks:
+    - ["editors", "client", 0, 0, {"label": "Editors", "rps": 20000, "readRatio": 0.3}]
+    - ["lb", "load_balancer", 260, 0, {"label": "Edge LB", "tech": "Envoy"}]
+    - ["ws","service",520,0,{"label":"WebSocket gateways","tech":"Go, sockets per editor","note":"Forward ops to the doc's owner","replicas":57}]
+    - ["doc_svc","service",780,0,{"label":"Document servers","tech":"Go, one owner per doc (consistent hashing)","note":"Order + transform ops in memory","replicas":30}]
+    - ["coord", "cache", 1040, 0, {"label": "Ownership map", "tech": "ZooKeeper / etcd", "hitRate": 1}]
+    - ["oplog","database",1040,150,{"label":"Operation log","tech":"Cassandra, partition = doc_id","replicas":14}]
+    - ["broadcast", "queue", 1040, 300, {"label": "Doc broadcast", "tech": "Redis Pub/Sub per doc"}]
+    - ["snapshots","object_storage",1560,0,{"label":"Snapshots","tech":"S3","replicas":3}]
+    - ["snapshotter","worker",1300,0,{"label":"Snapshotter","tech":"Go worker","note":"Folds ops into a snapshot every N ops","replicas":47}]
+  arrows:
+    - ["editors", "lb", "WSS + HTTPS"]
+    - ["lb", "ws", "WebSocket /docs/{id}"]
+    - ["ws", "doc_svc", "ops for the doc's owner"]
+    - ["doc_svc", "coord", "reads", "who owns doc:{id}"]
+    - ["doc_svc", "oplog", "writes", "append op (version)"]
+    - ["doc_svc", "broadcast", "writes", "PUBLISH doc:{id} transformed op"]
+    - ["broadcast", "snapshotter", "op stream"]
+    - ["snapshotter", "snapshots", "PUT snapshot every N ops"]
+    - ["broadcast", "ws", "push", "transformed ops + cursors to editors"]
+# How to defend each block when the interviewer points at it.
+defend:
+  lb: {"why": "Spreads WebSocket connections across gateways.", "alternatives": ["AWS NLB."], "questions": [{"q": "Do editors of one doc need the same gateway?", "a": "No, gateways forward to the document's owner; only the owner needs to be the same."}]}
+  ws: {"why": "Holds editor sockets and relays operations and cursor updates.", "alternatives": [], "questions": [{"q": "A gateway dies?", "a": "Clients reconnect to another gateway, resend unacknowledged ops, and fetch anything missed since their version."}]}
+  doc_svc: {"why": "Each document has one owner that orders and transforms its operations in memory.", "alternatives": ["A CRDT library like Yjs with servers that just relay and persist."], "questions": [{"q": "Why one owner and not a database lock?", "a": "Ordering in memory takes microseconds; a database round trip per keystroke would be far slower."}]}
+  coord: {"why": "The authoritative map of which server owns each document, with leases for failover.", "alternatives": ["Consistent hashing on a membership list."], "questions": [{"q": "Two servers think they own a doc?", "a": "Leases with fencing tokens from the coordinator; the op log rejects writes with a stale token."}]}
+  oplog: {"why": "Every operation durably appended with its version, the source of truth for replay.", "alternatives": ["Postgres partitioned by doc for smaller scale."], "questions": [{"q": "Does the log grow forever?", "a": "Old ops are folded into snapshots and archived; version history keeps checkpoints."}]}
+  broadcast: {"why": "Fans each transformed op out to the gateways of that document's editors.", "alternatives": ["Direct gateway connections from the owner."], "questions": [{"q": "Lost broadcast message?", "a": "Ops carry versions; a client that sees a gap fetches the missing ops from the log."}]}
+  snapshots: {"why": "Fast document loads without replaying the whole history.", "alternatives": [], "questions": [{"q": "How do you load a doc?", "a": "Latest snapshot plus the ops after its version."}]}
+  snapshotter: {"why": "Folds recent operations into a new snapshot every N ops, off the editing path.", "alternatives": [], "questions": [{"q": "Why not snapshot on every edit?", "a": "Snapshots are the whole document; writing it per keystroke would be wasteful."}]}

@@ -1,0 +1,151 @@
+id: flash-sale
+title: "Flash sale (Nike SNKRS drop)"
+difficulty: hard
+tags: ["contention", "spiky traffic"]
+names: ["flash sale", "nike snkrs", "sneaker drop", "limited drop", "black friday sale"]
+keywords: ["flash sale", "sale", "drop", "inventory", "stock", "limited", "sneakers", "checkout", "oversell", "waiting room"]
+prompt: "Design a flash sale where a limited stock of an item, say 10,000 pairs of sneakers, goes on sale at a set time and millions of people try to buy at once, without overselling."
+patterns: ["pattern-contention", "tech-redis", "pattern-scaling-reads"]
+core_entities:
+  - "Product / SKU: size, price"
+  - "Inventory: available count per SKU"
+  - "Reservation: user, SKU, expires_at"
+  - "Order: user, SKU, payment status"
+requirements:
+  functional:
+    - "Show the product page and countdown."
+    - "At sale time, let users try to buy; reserve stock while they pay."
+    - "Confirm orders on payment; release unpaid reservations."
+    - "One pair per customer."
+  non_functional:
+    - "Never oversell."
+    - "Survive millions of users at the same second."
+    - "Fair: first come or lottery, not bots."
+    - "Fail fast with 'sold out' rather than hang."
+  out_of_scope:
+    - "Shipping, returns, the payment processor's internals."
+estimates:
+  - { label: "Users", value: "~2M people at the drop time" }
+  - { label: "Requests", value: "~500k requests/s in the first seconds, mostly page and status reads" }
+  - { label: "Stock", value: "~10k units: sold out in seconds; only ~10k successful reservations matter" }
+api:
+  - "GET /products/{id} (static, CDN)"
+  - "POST /drops/{id}/enter → queue token / position"
+  - "POST /drops/{id}/reserve {sku} → reservation or sold out"
+  - "POST /reservations/{id}/checkout {payment} + Idempotency-Key"
+data_model:
+  - "inventory counter per SKU in Redis (authoritative during the sale), mirrored to the DB"
+  - "reservations: id, user_id, sku, expires_at, status; UNIQUE(user_id, drop_id)"
+  - "orders: id, reservation_id, payment status"
+steps:
+  - phase: requirements
+    title: "Sell a fixed stock fairly"
+    say: "Show the product, let users try to buy at the drop time, reserve while they pay, confirm on payment, and never oversell. Fairness and one per customer matter, and saying 'sold out' fast beats hanging."
+    points: ["No overselling", "Fair, one per customer", "Fail fast"]
+  - phase: estimation
+    title: "Millions of requests for thousands of items"
+    say: "Two million people produce maybe half a million requests a second at the drop, but only ten thousand can succeed. So the design is about rejecting cheaply and protecting the inventory counter and checkout."
+    points: ["~500k req/s", "~10k successes", "Reject cheaply"]
+  - phase: api
+    title: "Enter, reserve, check out"
+    say: "Product pages are static. Users enter a waiting room, then reserve a size, then check out with payment and an idempotency key. Reserve returns sold out immediately when stock is gone."
+    points: ["Static product page", "Enter → reserve → checkout", "Sold out fast"]
+  - phase: data_model
+    title: "A hot counter and reservations"
+    say: "During the sale the inventory count per SKU lives in Redis and is decremented atomically. Reservations have an expiry and a unique constraint per user per drop. Orders reference reservations."
+    points: ["Atomic counter in Redis", "Reservations with expiry", "One per user"]
+  - phase: high_level
+    title: "CDN, waiting room, atomic reserve"
+    say: "The product page and countdown come from the CDN. At the drop, users enter a virtual waiting room that admits them at the rate the reservation path can handle. The reservation service decrements stock atomically in Redis and writes the reservation; checkout charges through the payment provider and confirms the order. Expired reservations return stock."
+    points: ["CDN for pages", "Waiting room", "Atomic decrement + reservation"]
+    reveal: [buyers, cdn, lb, waiting_room, reserve_svc, inventory, db, payments, expiry, releaser]
+  - phase: deep_dive
+    title: "No overselling, absorbing the spike, fairness"
+    say: "Deep dives: never overselling, absorbing millions at once, and fairness against bots."
+    points: ["Lua decrement + expiry", "Waiting room + sold-out at the edge", "Lottery + bot defenses"]
+  - phase: tradeoffs
+    title: "Wrap up"
+    say: "The Redis counter is fast but must be reconciled with the database. The waiting room adds a wait but keeps everything stable. And a lottery is fairer than first-come but less exciting for some."
+    points: ["Redis + reconciliation", "Wait for stability", "Lottery vs FCFS"]
+deep_dives:
+  - id: no-oversell
+    title: "Never overselling"
+    question: "Ten thousand pairs and two million buyers. How do you guarantee you never sell pair number ten thousand and one?"
+    asks: ["How do you prevent overselling?", "How do you decrement inventory atomically?", "What if someone reserves and never pays?"]
+    answer: "Stock per size is a counter in Redis, and reserving runs a Lua script that checks the count is above zero and the user hasn't reserved, then decrements and records the reservation in one atomic step. The reservation is written to the database with an expiry. If payment doesn't complete in time, a job increments the counter back and expires the reservation. The database is reconciled with Redis after the sale."
+    points: ["Atomic check-and-decrement (Lua)", "One reservation per user", "Expiry returns stock", "Reconcile with DB"]
+    options:
+      - { level: bad, idea: "SELECT stock, then UPDATE if positive", why: "Thousands of concurrent requests read the same number and oversell." }
+      - { level: good, idea: "UPDATE inventory SET stock = stock - 1 WHERE stock > 0 in the DB", why: "Correct, but one hot row can't take hundreds of thousands of attempts a second." }
+      - { level: great, idea: "Atomic Lua decrement in Redis with expiring reservations", why: "Correct and fast enough for the spike, with stock returned on non-payment." }
+  - id: spike
+    title: "Absorbing millions at the same second"
+    question: "Two million people press buy at exactly 10:00. How does the system survive?"
+    asks: ["How do you handle the traffic spike?", "How do you protect the backend during a drop?"]
+    answer: "Make most requests never reach the backend: the product page, countdown and even the 'sold out' state are static and served from the CDN, flipped by a single flag. Buy requests go into a virtual waiting room that admits users at the reservation path's real throughput, with a signed token. Once stock hits zero, the sold-out flag is pushed to the edge and the waiting room tells everyone immediately."
+    points: ["Static pages + sold-out flag at the CDN", "Waiting room admits at real throughput", "Signed admission token", "Instant sold-out for everyone"]
+    options:
+      - { level: bad, idea: "Autoscale the web servers", why: "Scales the front but every request still hammers inventory." }
+      - { level: good, idea: "Rate limit per user", why: "Protects the backend but users get errors and retry storms." }
+      - { level: great, idea: "Edge-served pages and sold-out state with a waiting room", why: "Backend sees only what it can handle, and everyone gets a clear answer." }
+  - id: fairness
+    title: "Fairness and bots"
+    question: "Bots buy everything in the first second. How do you keep it fair for real people?"
+    asks: ["How do you stop bots in a flash sale?", "Lottery or first come first served?"]
+    answer: "Require a verified account with history to enter, limit one per customer and per payment method and address, and add a challenge at entry. Better still, use a lottery: everyone who enters during a window, say ten minutes, gets a random position, so speed and bots don't win. Winners get a reservation and a time window to pay."
+    points: ["Verified accounts + challenges", "One per customer, card, address", "Lottery over an entry window"]
+    options:
+      - { level: bad, idea: "First request wins", why: "Bots with the fastest scripts win everything." }
+      - { level: good, idea: "CAPTCHAs and per-account limits", why: "Helps, but bot farms with many accounts still dominate." }
+      - { level: great, idea: "Lottery entry window with verified accounts and per-customer limits", why: "Speed stops mattering, so bots lose their edge." }
+rubric:
+  requirements: ["No overselling", "Fair, one per customer", "Fail fast"]
+  estimation: ["~500k req/s", "~10k successes", "Reject cheaply"]
+  api: ["Static product page", "Enter → reserve → checkout", "Sold out fast"]
+  data_model: ["Atomic counter in Redis", "Reservations with expiry", "One per user"]
+  high_level: ["CDN for pages", "Waiting room", "Atomic decrement + reservation"]
+  deep_dive: ["Lua decrement + expiry", "Waiting room + sold-out at the edge", "Lottery + bot defenses"]
+  tradeoffs: ["Redis + reconciliation", "Wait for stability", "Lottery vs FCFS"]
+pitfalls:
+  - "Read-then-write stock checks."
+  - "Letting all traffic hit the inventory database."
+  - "First-come-first-served with no bot protection."
+  - "Reservations that never expire."
+levels:
+  mid: "Inventory decremented safely, orders created."
+  senior: "Atomic decrement in Redis, expiring reservations, waiting room and edge caching for the spike."
+  staff: "Lottery fairness, bot and fraud defenses, and reconciliation between Redis and the database."
+reference:
+  blocks:
+    - ["buyers", "client", 0, 0, {"label": "Buyers", "rps": 100000, "readRatio": 0.97}]
+    - ["cdn","cdn",260,0,{"label":"CDN","tech":"Akamai","note":"Product page, countdown, sold-out flag","hitRate":0.95,"replicas":2}]
+    - ["lb", "load_balancer", 520, 0, {"label": "API gateway (L7)", "tech": "Envoy + bot protection"}]
+    - ["waiting_room","service",780,0,{"label":"Virtual waiting room","tech":"Go + Redis sorted set","note":"Admits at reservation throughput","replicas":6}]
+    - ["reserve_svc","service",1040,0,{"label":"Reservation + checkout service","tech":"Go service","note":"Lua decrement, reservations, checkout","replicas":5}]
+    - ["inventory", "database", 1300, 0, {"label": "Inventory counters", "tech": "Redis + Lua (authoritative during the sale)", "capacity": 100000}]
+    - ["db","database",1560,0,{"label":"Reservations + orders","tech":"Postgres, UNIQUE(user_id, drop_id)","replicas":7}]
+    - ["payments","service",1300,150,{"label":"Payment provider","tech":"Stripe / Adyen (external)","replicas":6}]
+    - ["expiry", "queue", 1300, 300, {"label": "reservation-expiry", "tech": "SQS delayed messages"}]
+    - ["releaser","worker",1560,150,{"label":"Expiry worker","tech":"Go consumer","note":"Return stock for unpaid reservations","replicas":11}]
+  arrows:
+    - ["buyers", "cdn", "product page, status"]
+    - ["cdn", "lb", "misses + buy requests"]
+    - ["lb", "waiting_room", "writes", "POST /enter, /reserve"]
+    - ["waiting_room", "reserve_svc", "admitted requests + token"]
+    - ["reserve_svc", "inventory", "Lua check-and-decrement"]
+    - ["reserve_svc", "db", "insert reservation / order"]
+    - ["reserve_svc", "payments", "charge (Idempotency-Key)"]
+    - ["reserve_svc", "expiry", "writes", "schedule expiry check"]
+    - ["expiry", "releaser", "due reservations"]
+    - ["releaser", "db", "expire unpaid + return stock"]
+# How to defend each block when the interviewer points at it.
+defend:
+  cdn: {"why": "Product pages, the countdown and the sold-out state are the same for everyone, so the edge answers almost all traffic.", "alternatives": ["Cloudflare."], "questions": [{"q": "How does everyone learn it's sold out?", "a": "One flag in a small JSON file with a one-second TTL; flipping it reaches every edge within seconds."}]}
+  lb: {"why": "Authenticates, filters bots and routes buy attempts to the waiting room.", "alternatives": ["AWS WAF + ALB."], "questions": [{"q": "Bot protection at the gateway?", "a": "Device fingerprinting, challenges and rate limits before anything reaches the waiting room."}]}
+  waiting_room: {"why": "Turns a stampede into an orderly line admitted at the reservation path's real throughput.", "alternatives": ["Queue-it as a product."], "questions": [{"q": "Isn't waiting annoying?", "a": "Less annoying than errors and retries; users see their position and a clear result."}]}
+  reserve_svc: {"why": "Atomically reserves stock, writes reservations, and confirms orders after payment.", "alternatives": [], "questions": [{"q": "Payment succeeds after the reservation expired?", "a": "Confirm only if the reservation is still ours; otherwise refund automatically."}]}
+  inventory: {"why": "The hot counter lives in Redis during the sale so hundreds of thousands of attempts a second can be answered.", "alternatives": ["Pre-split stock into buckets across shards for even more throughput."], "questions": [{"q": "Redis fails mid-sale?", "a": "Promote the replica; reservations in the database let us reconcile the exact count afterwards."}]}
+  db: {"why": "Durable reservations and orders with a unique constraint per user per drop.", "alternatives": [], "questions": [{"q": "Can it take the reservation writes?", "a": "Only about ten thousand succeed, so the database sees a modest load; failures stop at Redis."}]}
+  payments: {"why": "Card handling stays with the provider; idempotency keys make retries safe.", "alternatives": [], "questions": [{"q": "Payment provider slow during the drop?", "a": "Reservations have a few minutes to pay, so a slow provider doesn't lose the pair."}]}
+  expiry: {"why": "Each reservation schedules a check at its expiry time.", "alternatives": ["Redis sorted set by expiry."], "questions": [{"q": "Why not a cron?", "a": "A delayed message fires right at expiry, so stock returns promptly to the next person."}]}
+  releaser: {"why": "Expires unpaid reservations and returns their stock to the counter.", "alternatives": [], "questions": [{"q": "Returned stock after sold out?", "a": "The counter goes back up and the sold-out flag flips back so the waiting room admits more people."}]}

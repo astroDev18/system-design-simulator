@@ -1,0 +1,143 @@
+id: distributed-cache
+title: "Distributed cache (Redis / Memcached)"
+difficulty: hard
+tags: ["partitioning", "replication"]
+names: ["distributed cache", "redis", "memcached", "key value cache"]
+keywords: ["cache", "key value", "keys", "eviction", "lru", "ttl", "consistent hashing", "nodes", "replication", "hot keys"]
+prompt: "Design a distributed in-memory key-value cache that many services use for get, set and delete with TTLs, scaling to terabytes and millions of operations per second."
+patterns: ["concept-consistent-hashing", "concept-replication", "concept-caching"]
+core_entities:
+  - "Key / value with TTL"
+  - "Node: a cache server holding a share of keys"
+  - "Partition / slot: a range of the hash space"
+  - "Cluster config: which node owns which slots"
+requirements:
+  functional:
+    - "get(key), set(key, value, ttl), delete(key)."
+    - "Evict when memory is full."
+    - "Add and remove nodes."
+  non_functional:
+    - "Sub-millisecond latency at p99."
+    - "Millions of ops/s; terabytes of data."
+    - "Survive a node failure without losing the whole cache."
+    - "Availability over strict consistency (it's a cache)."
+  out_of_scope:
+    - "Persistence guarantees like a database, complex data types beyond strings (mention)."
+estimates:
+  - { label: "Throughput", value: "~5M ops/s, ~80% reads" }
+  - { label: "Data", value: "~2 TB of values → ~30 nodes with 64 GB usable each, plus replicas" }
+  - { label: "Per node", value: "~150k ops/s per node is comfortable for an event-loop server" }
+api:
+  - "GET key → value | miss"
+  - "SET key value [EX ttl]"
+  - "DEL key"
+  - "Client library: hashes key → node from the cluster map"
+data_model:
+  - "Per node: hash table key → entry + LRU list for eviction"
+  - "Entry: value, expires_at"
+  - "Cluster map: 16,384 hash slots → primary + replica nodes (versioned)"
+steps:
+  - phase: requirements
+    title: "Get, set, delete, evict"
+    say: "A key-value cache with get, set with TTL, delete, and eviction when full, scaling by adding nodes. It's a cache, so I'd favor availability and latency over strong consistency, and losing some data on failure is acceptable."
+    points: ["get / set / delete + TTL", "Eviction", "AP over CP"]
+  - phase: estimation
+    title: "About thirty nodes"
+    say: "Five million operations a second and two terabytes. At around a hundred and fifty thousand ops and sixty-four gigabytes per node, that's about thirty primaries, plus a replica each."
+    points: ["~5M ops/s", "~2 TB", "~30 primaries + replicas"]
+  - phase: api
+    title: "Smart client"
+    say: "The API is get, set and delete. The client library hashes the key to find the owning node using a cluster map, so there's no proxy hop in the data path."
+    points: ["GET / SET / DEL", "Client-side routing", "Cluster map"]
+  - phase: data_model
+    title: "Hash table plus LRU"
+    say: "On each node, a hash table from key to entry, with an LRU list for eviction and an expiry time per entry. Across the cluster, a fixed number of hash slots map to nodes."
+    points: ["Hash table + LRU list", "Lazy + sampled expiry", "Hash slots → nodes"]
+  - phase: high_level
+    title: "Partitioned nodes with replicas"
+    say: "Application services use a client library that routes each key to a node by hash slot. Each primary has an async replica. A small coordination service holds the cluster map and handles failover."
+    points: ["Client routes by slot", "Primary + replica", "Coordinator for config"]
+    reveal: [apps, client_lib, nodes, node_svc, db, replication, replicas, coord]
+  - phase: deep_dive
+    title: "Partitioning, failover and hot keys"
+    say: "Deep dives: consistent hashing and resharding, replication and failover, and hot keys."
+    points: ["Hash slots / consistent hashing", "Async replicas + failover", "Hot-key replication"]
+  - phase: tradeoffs
+    title: "Wrap up"
+    say: "Async replication means a failover can lose the last few writes, acceptable for a cache. Client-side routing avoids a proxy hop but puts logic in every client. And LRU approximations trade a little accuracy for constant-time eviction."
+    points: ["Lossy failover", "Smart clients", "Approximate LRU"]
+deep_dives:
+  - id: partitioning
+    title: "Partitioning keys across nodes"
+    question: "How do you decide which node holds a key, and what happens when you add a node?"
+    asks: ["How does consistent hashing work?", "How do you reshard a cache?", "Why not hash mod N?"]
+    answer: "Hashing modulo the node count would remap almost every key when a node is added. Instead use consistent hashing, or Redis-style fixed hash slots: hash the key into one of 16,384 slots, and assign slots to nodes. Adding a node moves only some slots, and keys in those slots migrate while the cluster map's version tells clients where to go, with redirects for keys mid-move."
+    points: ["Not mod N", "Hash slots or a ring with virtual nodes", "Move only some slots", "Versioned map + redirects"]
+    options:
+      - { level: bad, idea: "hash(key) mod N", why: "Adding one node remaps nearly every key, a cache-wide miss storm." }
+      - { level: good, idea: "Consistent hash ring", why: "Only about 1/N of keys move, but load is uneven without virtual nodes." }
+      - { level: great, idea: "Fixed hash slots (or virtual nodes) with a versioned cluster map", why: "Even load, small migrations, and clients follow redirects during moves." }
+  - id: failover
+    title: "Replication and failover"
+    question: "A cache node dies. What happens to its keys and the services using them?"
+    asks: ["How do you replicate a cache?", "How do you handle node failure?"]
+    answer: "Each primary streams writes asynchronously to a replica in another zone. Health checks from the coordinator, or a quorum of other nodes, detect the failure, promote the replica, and bump the cluster map version; clients refresh and carry on. The last few writes may be lost, which is acceptable for a cache. Without replicas, the keys just miss and fall through to the database, so the database must survive that."
+    points: ["Async replica per primary", "Quorum detects failure", "Promote + new map version", "Some writes lost: fine for a cache"]
+    options:
+      - { level: bad, idea: "No replicas", why: "A node loss sends a sudden wave of misses to the database." }
+      - { level: good, idea: "Synchronous replication", why: "No loss, but every write waits for the replica, hurting latency." }
+      - { level: great, idea: "Async replicas with quorum-based failover", why: "Fast writes, quick recovery, and loss limited to a few recent writes." }
+  - id: hot-keys
+    title: "Hot keys"
+    question: "One key gets a million reads a second. What do you do?"
+    asks: ["How do you handle a hot key?", "What about a celebrity key everyone reads?"]
+    answer: "One node can't serve that alone. Options: a small local in-process cache in the clients for a second or two, which absorbs most of it; or replicate the hot key to several nodes by appending a random suffix and reading any copy. Detect hot keys by sampling per-key counts. For writes to a hot key, accept that it serializes on one node, or split the value itself."
+    points: ["Client-side near cache", "Replicate with key suffixes", "Detect by sampling"]
+    options:
+      - { level: bad, idea: "Bigger machine for that node", why: "Still one node, and the next hot key lands elsewhere." }
+      - { level: good, idea: "Read from the replica too", why: "Doubles capacity, not enough for a million a second." }
+      - { level: great, idea: "Short-lived client near cache plus key suffix replication", why: "Spreads the load widely and adapts to whichever key is hot." }
+rubric:
+  requirements: ["get / set / delete + TTL", "Eviction", "AP over CP"]
+  estimation: ["~5M ops/s", "~2 TB", "~30 primaries + replicas"]
+  api: ["GET / SET / DEL", "Client-side routing", "Cluster map"]
+  data_model: ["Hash table + LRU list", "Lazy + sampled expiry", "Hash slots → nodes"]
+  high_level: ["Client routes by slot", "Primary + replica", "Coordinator for config"]
+  deep_dive: ["Hash slots / consistent hashing", "Async replicas + failover", "Hot-key replication"]
+  tradeoffs: ["Lossy failover", "Smart clients", "Approximate LRU"]
+pitfalls:
+  - "Using hash mod N for placement."
+  - "Synchronous replication for a cache."
+  - "Ignoring hot keys and thundering herds."
+levels:
+  mid: "Hash table with LRU and TTL, keys spread across nodes."
+  senior: "Consistent hashing or slots with resharding, async replicas and failover, hot-key handling."
+  staff: "Memory fragmentation and slab allocation, cross-zone traffic cost, and protecting the database during cache failures."
+reference:
+  blocks:
+    - ["apps", "client", 0, 0, {"label": "Application services", "rps": 50000, "readRatio": 0.8}]
+    - ["client_lib", "load_balancer", 260, 0, {"label": "Cluster-aware client", "tech": "Client library, routes by hash slot", "note": "No proxy hop", "capacity": 1000000}]
+    - ["nodes", "cache", 520, 0, {"label": "Cache primaries", "tech": "Redis Cluster nodes (16,384 slots)", "note": "Hash table + LRU per node", "hitRate": 0.95}]
+    - ["node_svc","service",780,0,{"label":"Miss path","tech":"Application read-through","note":"On miss, read the database and SET","replicas":37}]
+    - ["db","database",1040,0,{"label":"Backing database","tech":"Postgres / DynamoDB (the source of truth)","replicas":18}]
+    - ["replication", "queue", 1040, 150, {"label": "Replication stream", "tech": "Async primary → replica"}]
+    - ["replicas","worker",1300,0,{"label":"Cache replicas","tech":"Redis replicas in another AZ","note":"Apply writes; promoted on failover","replicas":58}]
+    - ["coord","object_storage",1560,0,{"label":"Cluster config","tech":"etcd / Sentinel quorum","note":"Slot map, versions, failover","replicas":4}]
+  arrows:
+    - ["apps", "client_lib", "get / set / del"]
+    - ["client_lib", "nodes", "RESP over TCP to slot owner"]
+    - ["nodes", "node_svc", "misses"]
+    - ["node_svc", "db", "read source of truth"]
+    - ["client_lib", "node_svc", "writes", "write-through on SET"]
+    - ["node_svc", "replication", "writes", "replicate writes"]
+    - ["replication", "replicas", "async stream"]
+    - ["replicas", "coord", "heartbeats + offsets"]
+# How to defend each block when the interviewer points at it.
+defend:
+  client_lib: {"why": "Routes every operation straight to the node owning the key's slot, using a cached cluster map, so there's no proxy hop.", "alternatives": ["A proxy like Twemproxy or Envoy's Redis filter, simpler clients but one more hop."], "questions": [{"q": "What if the client's map is stale?", "a": "The node answers MOVED with the new owner; the client updates its map and retries."}]}
+  nodes: {"why": "In-memory hash tables with LRU eviction and TTLs, each owning a share of the hash slots.", "alternatives": ["Memcached: simpler and multithreaded, no replication or data types."], "questions": [{"q": "How does TTL expiry work?", "a": "Lazily on read, plus a background sampler that deletes a random set of expired keys each cycle."}]}
+  node_svc: {"why": "On a miss, the application reads the source of truth and fills the cache; writes go to the database and delete or update the key.", "alternatives": [], "questions": [{"q": "A thousand requests miss the same key at once?", "a": "Single-flight: one request refills it while the others wait, or serve stale while refreshing."}]}
+  db: {"why": "The cache is never the source of truth; misses and writes go here.", "alternatives": [], "questions": [{"q": "Will the database survive a cache node loss?", "a": "Only if sized for it, or with request coalescing and rate limits on the miss path."}]}
+  replication: {"why": "Writes stream asynchronously from each primary to its replica.", "alternatives": [], "questions": [{"q": "How much can you lose?", "a": "Whatever hadn't replicated, usually milliseconds of writes."}]}
+  replicas: {"why": "Hold a copy of each primary's data in another zone, ready to be promoted.", "alternatives": [], "questions": [{"q": "Can replicas serve reads?", "a": "Yes, for read-heavy keys, accepting slightly stale data."}]}
+  coord: {"why": "A small quorum holds the authoritative slot map and decides failovers, avoiding split brain.", "alternatives": ["Redis Cluster's gossip-based consensus instead of an external store."], "questions": [{"q": "Why a quorum?", "a": "So a network partition can't make two nodes both think they're primary."}]}

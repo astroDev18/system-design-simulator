@@ -1,0 +1,145 @@
+id: yelp
+title: "Local business search and reviews (Yelp)"
+difficulty: medium
+tags: ["geospatial", "search"]
+names: ["yelp", "google maps places", "tripadvisor", "foursquare"]
+keywords: ["business", "businesses", "restaurants", "reviews", "review", "rating", "nearby", "near me", "search", "location"]
+prompt: "Design a service where people search for businesses near them by keyword and category, view details, and leave reviews with star ratings."
+patterns: ["concept-geospatial", "tech-elasticsearch", "pattern-contention"]
+core_entities:
+  - "Business: name, category, location, average rating, review count"
+  - "Review: user, business, stars, text"
+  - "User"
+requirements:
+  functional:
+    - "Search businesses by keyword, category and location."
+    - "View a business with its reviews."
+    - "Leave one review per business with 1–5 stars."
+  non_functional:
+    - "Search under ~500 ms."
+    - "Reads vastly outnumber writes."
+    - "Average rating stays accurate as reviews arrive."
+    - "One review per user per business."
+  out_of_scope:
+    - "Reservations, ads, photo uploads (mention presigned uploads)."
+estimates:
+  - { label: "Businesses", value: "~10M businesses, ~1 KB each: fits in one search cluster" }
+  - { label: "Searches", value: "~100M DAU × 5 ≈ 6k searches/s" }
+  - { label: "Reviews", value: "~100k reviews/day ≈ ~1/s" }
+api:
+  - "GET /search?q&category&lat&lng&radius&cursor → businesses"
+  - "GET /businesses/{id} → details + reviews page"
+  - "POST /businesses/{id}/reviews {stars, text} (409 if already reviewed)"
+data_model:
+  - "businesses: id, name, category, lat, lng, geohash, avg_rating, review_count"
+  - "reviews: id, business_id, user_id, stars, text, created_at, UNIQUE(user_id, business_id)"
+  - "search index: business documents with geo_point, name, category, rating"
+steps:
+  - phase: requirements
+    title: "Search, view, review"
+    say: "Search near a location by keyword and category, view details and reviews, and leave one review per business. It's read-heavy, and the rating must stay right."
+    points: ["Search / view / review", "One review per user", "Accurate averages"]
+  - phase: estimation
+    title: "Small data, many reads"
+    say: "Ten million businesses fit in a single search cluster. Searches run thousands a second, reviews about one a second. So it's a read-scaling and geo-query problem, not a storage problem."
+    points: ["~10M businesses", "~6k searches/s", "~1 review/s"]
+  - phase: api
+    title: "Search with location"
+    say: "Search takes keyword, category, a point and radius, with cursor pagination. Reviews are a POST that returns a conflict if the user already reviewed that business."
+    points: ["Geo + text params", "Cursor pagination", "409 on duplicate review"]
+  - phase: data_model
+    title: "Businesses, reviews, a geo index"
+    say: "Businesses and reviews in Postgres, with a unique constraint on user and business. Average rating and count are stored on the business row. A search index holds businesses with a geo point for text and distance queries."
+    points: ["UNIQUE(user, business)", "Stored avg + count", "Geo search index"]
+  - phase: high_level
+    title: "Search service on Elasticsearch"
+    say: "Search requests go to a search service that queries Elasticsearch with a geo-distance filter, text match and category filter. Business pages come from the business service with a cache. Reviews write Postgres, and changes flow through CDC to keep the index fresh."
+    points: ["Elasticsearch geo + text", "Business cache", "CDC to the index"]
+    reveal: [users, lb, search_svc, biz_svc, es, cache, db]
+  - phase: deep_dive
+    title: "Geo search, ratings, and uniqueness"
+    say: "Deep dives: how 'near me' search works, keeping the average rating correct under concurrent reviews, and enforcing one review per user."
+    points: ["Geohash / geo_point", "Atomic rating update", "Unique constraint"]
+    reveal: [cdc, indexer]
+  - phase: tradeoffs
+    title: "Wrap up"
+    say: "The search index lags the database by seconds, which is fine for search. Storing the average on the row is a denormalization that needs an atomic update. And Elasticsearch adds an operational system in exchange for fast geo and text queries."
+    points: ["Seconds of index lag", "Denormalized rating", "ES operational cost"]
+deep_dives:
+  - id: geo-search
+    title: "Searching near a location"
+    question: "How do you find coffee shops within two miles of me, fast?"
+    asks: ["How does 'near me' search work?", "How do you index locations?", "What's a geohash?"]
+    answer: "Each business is indexed in Elasticsearch with a geo_point. A query combines a geo-distance filter around the user's location, a text match on the name and category, and sorts by a blend of relevance, distance and rating. Under the hood that's a spatial index, like a BKD tree or geohash cells, so it only looks at nearby businesses rather than scanning all of them."
+    points: ["geo_point + geo-distance filter", "Text + category in the same query", "Spatial index avoids full scans"]
+    options:
+      - { level: bad, idea: "Compute distance to every business in SQL", why: "Scans ten million rows for every search." }
+      - { level: good, idea: "Geohash prefix column with a B-tree index in Postgres", why: "Works for proximity, but text search and ranking are weak." }
+      - { level: great, idea: "Elasticsearch with geo_point plus text and filters", why: "One query does distance, text, category and ranking." }
+  - id: ratings
+    title: "Keeping average ratings right"
+    question: "Two people review the same business at the same moment. How does the average stay correct?"
+    asks: ["How do you compute the average rating?", "How do you update the review count?"]
+    answer: "Insert the review and update the business row in one transaction with an atomic expression: review_count = review_count + 1 and rating_sum = rating_sum + stars, and the average is sum over count. Because the update is atomic in the database, concurrent reviews can't overwrite each other, and we never re-average all reviews on each write."
+    points: ["Store sum and count", "Atomic increment in the same transaction", "No read-modify-write"]
+    options:
+      - { level: bad, idea: "Read the average, compute a new one in the app, write it back", why: "Two concurrent reviews lose one update." }
+      - { level: good, idea: "Recompute AVG over all reviews on each write", why: "Correct but slow for businesses with many reviews." }
+      - { level: great, idea: "Atomic sum and count update in the review transaction", why: "Correct under concurrency and constant time." }
+  - id: one-review
+    title: "One review per user"
+    question: "How do you make sure a user can only review a business once?"
+    asks: ["What stops duplicate reviews?", "How do you enforce one review per user per business?"]
+    answer: "A unique constraint on user_id and business_id in the reviews table. The insert fails with a conflict if the review exists, and the API returns 409 with an option to edit instead. Checking in application code first isn't enough, because two requests can both pass the check."
+    points: ["UNIQUE(user_id, business_id)", "409 → offer edit", "App checks alone race"]
+    options:
+      - { level: bad, idea: "Check for an existing review in code, then insert", why: "Two quick submits both pass the check." }
+      - { level: good, idea: "A distributed lock per user and business", why: "Works, but it's another system for what the database gives free." }
+      - { level: great, idea: "Database unique constraint", why: "Atomic, simple, and impossible to bypass." }
+rubric:
+  requirements: ["Search / view / review", "One review per user", "Accurate averages"]
+  estimation: ["~10M businesses", "~6k searches/s", "~1 review/s"]
+  api: ["Geo + text params", "Cursor pagination", "409 on duplicate review"]
+  data_model: ["UNIQUE(user, business)", "Stored avg + count", "Geo search index"]
+  high_level: ["Elasticsearch geo + text", "Business cache", "CDC to the index"]
+  deep_dive: ["Geohash / geo_point", "Atomic rating update", "Unique constraint"]
+  tradeoffs: ["Seconds of index lag", "Denormalized rating", "ES operational cost"]
+pitfalls:
+  - "Distance calculations over every row."
+  - "Read-modify-write on the average rating."
+  - "Enforcing uniqueness only in application code."
+levels:
+  mid: "Search by location with some spatial index, reviews stored, average rating shown."
+  senior: "Elasticsearch geo plus text, atomic rating updates, unique constraint, CDC to keep the index fresh."
+  staff: "Ranking that blends distance, rating and recency, abuse and fake-review detection, and dense-city hot spots."
+reference:
+  blocks:
+    - ["users", "client", 0, 0, {"label": "Users", "rps": 8000, "readRatio": 0.97}]
+    - ["lb", "load_balancer", 260, 0, {"label": "API gateway (L7)", "tech": "Envoy"}]
+    - ["search_svc","service",520,0,{"label":"Search service","tech":"Go service","note":"Builds geo + text queries","replicas":7}]
+    - ["biz_svc","service",520,150,{"label":"Business + review service","tech":"Go service","note":"Details, reviews, rating updates","replicas":7}]
+    - ["es","database",1560,0,{"label":"Search index","tech":"Elasticsearch (geo_point)","note":"Businesses with location, category, rating","replicas":2}]
+    - ["cache", "cache", 780, 0, {"label": "Business cache", "tech": "Redis", "hitRate": 0.9}]
+    - ["db", "database", 780, 150, {"label": "Businesses + reviews", "tech": "Postgres", "note": "UNIQUE(user, business); rating sum + count"}]
+    - ["cdc", "queue", 1040, 0, {"label": "Change stream", "tech": "Debezium → Kafka"}]
+    - ["indexer", "worker", 1300, 0, {"label": "Indexer", "tech": "Kafka consumer", "note": "Upserts business documents"}]
+  arrows:
+    - ["users", "lb", "HTTPS /search, /businesses"]
+    - ["lb", "search_svc", "reads", "GET /search"]
+    - ["lb", "biz_svc", "/businesses, POST reviews"]
+    - ["search_svc", "es", "geo-distance + text query"]
+    - ["biz_svc", "cache", "GET business:{id}"]
+    - ["biz_svc", "db", "txn: insert review + atomic rating update"]
+    - ["db", "cdc", "writes", "WAL changes"]
+    - ["cdc", "indexer", "business changes"]
+    - ["indexer", "es", "upsert business doc"]
+# How to defend each block when the interviewer points at it.
+defend:
+  lb: {"why": "One entry that routes search and business calls to separately scaled services.", "alternatives": ["AWS API Gateway."], "questions": [{"q": "Why split search and business services?", "a": "Search is the heavy, latency-sensitive path on Elasticsearch; business pages and reviews hit Postgres. They scale and fail separately."}]}
+  search_svc: {"why": "Turns a request into an Elasticsearch query: geo-distance filter, text match, category, and a ranking blend.", "alternatives": [], "questions": [{"q": "How do you rank results?", "a": "A function score mixing text relevance, distance decay and rating, tuned with click data later."}]}
+  biz_svc: {"why": "Serves business pages and writes reviews with the atomic rating update.", "alternatives": [], "questions": [{"q": "How do you page through 10,000 reviews?", "a": "Cursor on (created_at, id) with an index on business_id and created_at."}]}
+  es: {"why": "Built for geo plus text plus filters in one query, which Postgres does poorly together.", "alternatives": ["OpenSearch; PostGIS with pg_trgm at smaller scale."], "questions": [{"q": "Is the index the source of truth?", "a": "No, Postgres is; the index is rebuilt from it via CDC or a full reindex."}]}
+  cache: {"why": "Business pages are read thousands of times per change.", "alternatives": ["Memcached."], "questions": [{"q": "A new review doesn't show up?", "a": "The review write deletes the business key, so the next read refills it."}]}
+  db: {"why": "Reviews need a unique constraint and the rating update needs a transaction, so Postgres.", "alternatives": ["MySQL."], "questions": [{"q": "Does one primary handle the writes?", "a": "About one review a second, easily; reads are mostly served by the cache and the search index."}]}
+  cdc: {"why": "Streams business changes to the indexer without dual writes from the app.", "alternatives": ["Postgres logical replication."], "questions": [{"q": "Why not write ES from the app?", "a": "If one write fails the two drift; CDC gives one write path and replay."}]}
+  indexer: {"why": "Applies changes to the search index idempotently by business id.", "alternatives": [], "questions": [{"q": "How fresh is search?", "a": "Seconds behind the database, which is fine for search results."}]}

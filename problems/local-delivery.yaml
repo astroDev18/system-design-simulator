@@ -1,0 +1,143 @@
+id: local-delivery
+title: Quick-commerce availability and ordering
+difficulty: medium
+tags: [read-heavy, contention, geospatial]
+prompt: Design the backend for an app that delivers groceries within the hour from hundreds of small local warehouses. Customers see what can reach them, and place orders without anyone buying stock that's already gone.
+patterns: [pattern-scaling-reads, pattern-contention, concept-geospatial]
+core_entities:
+  - "Item: a product in the catalog (oat milk 1L)"
+  - "Warehouse: a site with a location and a service area"
+  - "Stock: how many of an item a warehouse holds (the physical inventory)"
+  - "Order and order lines: what a customer bought, from which warehouse"
+requirements:
+  functional:
+    - Show the items a customer can get delivered within the hour, with how many are available, based on their location.
+    - Place an order for several items at once.
+  non_functional:
+    - Availability loads fast (under ~100 ms), since every screen shows it.
+    - Ordering never sells stock that isn't there; it can be slower than browsing.
+    - Thousands of warehouses, tens of thousands of products.
+    - Browsing outnumbers ordering by 30x or more.
+  out_of_scope:
+    - Payments, courier routing, catalog search, returns (mention where they'd plug in).
+estimates:
+  - { label: Orders, value: "~5M/day ≈ 60/s average, ~200/s at the dinner peak" }
+  - { label: Availability reads, value: "~30 views per order → ~2k/s average, ~7k/s at peak" }
+  - { label: Stock rows, value: "2k warehouses × ~5k products each ≈ 10M rows: one Postgres handles it" }
+  - { label: Stock changes, value: "orders plus restocks and scans: a few hundred writes/s" }
+api:
+  - "GET /availability?lat&lng&cursor → [{item_id, name, qty}] (qty summed across warehouses that can reach you)"
+  - "POST /orders {lat, lng, lines: [{item_id, qty}]} + Idempotency-Key → order | out_of_stock(items)"
+data_model:
+  - "items: id, name, details (catalog)"
+  - "warehouses: id, location, region_id"
+  - "stock: (warehouse_id, item_id) PK, qty CHECK (qty >= 0), version"
+  - "orders: id, user_id, warehouse_id, status, idempotency_key UNIQUE; order_lines: order_id, item_id, qty"
+  - "service areas: map cell (H3) → warehouses that reach it within the hour, rebuilt from drive times"
+steps:
+  - phase: requirements
+    title: Browse fast, order safely
+    say: Two paths with opposite needs. Browsing is most of the traffic and must be fast, and a few seconds of staleness is fine. Ordering is rare but must never sell stock that isn't there. I'd also confirm whether one order can come from several warehouses; I'll assume one warehouse per order to keep delivery simple.
+    points: [Read path is fast and can be stale, Write path is strongly consistent, One warehouse per order]
+  - phase: estimation
+    title: It's the reads
+    say: Five million orders a day is about sixty a second, a couple of hundred at peak. Each order comes after thirty or so availability views, so reads peak around seven thousand a second. Stock is about ten million rows. Writes are small; reads are what we design for.
+    points: ["~200 orders/s peak", "~7k reads/s peak", "~10M stock rows"]
+  - phase: api
+    title: Location in, counts out
+    say: Availability takes the customer's location and returns items with a quantity. Ordering takes the location and the lines with an idempotency key, and either succeeds or says which items ran out.
+    points: [Location on both calls, Idempotency-Key on orders, Clear out-of-stock error]
+  - phase: data_model
+    title: Item versus stock
+    say: The key distinction is item versus stock. An item is the product; stock is how many a given warehouse holds. Availability is the sum of stock over warehouses that can reach you. Stock has a quantity with a non-negative check, so the database itself refuses to oversell.
+    points: [Item is the product, Stock is per warehouse, "CHECK qty >= 0"]
+  - phase: high_level
+    title: Area lookup, cached reads, one transaction for orders
+    say: Behind the gateway, a small service maps a location to the warehouses that can deliver to it, from precomputed service areas held in memory. The availability service asks it, then reads summed stock from a short-lived cache, falling back to read replicas. The order service picks a warehouse that has every item and decrements stock in one transaction on the primary.
+    points: [Service-area lookup in memory, Cache with a short TTL then replicas, Orders in one transaction on the primary]
+    reveal: [shoppers, api_lb, avail_svc, order_svc, area_svc, avail_cache, inv_replicas, inv_db, stock_feed, stock_svc]
+  - phase: deep_dive
+    title: Drive time, fast reads, no overselling
+    say: Three deep dives. Which warehouses can actually deliver within the hour, since a river or traffic makes distance misleading. How availability stays fast at peak. And how two customers can't buy the last item.
+    points: [Drive-time service areas, Cache keyed by area, Conditional decrement]
+  - phase: tradeoffs
+    title: Wrap up
+    say: The trade-offs. Availability can be a few seconds stale, so a customer may see an item that's gone by checkout; the order path catches it and offers a substitute. One warehouse per order keeps delivery simple but can fail an order another warehouse could have completed. And sharding by region keeps each order's transaction on one database.
+    points: [Stale reads caught at order time, One warehouse per order, Shard by region]
+deep_dives:
+  - id: service-area
+    title: Which warehouses can deliver to me?
+    question: Two warehouses are both three miles away, but one is across a river. How do you decide which can deliver within the hour?
+    answer: Distance isn't drive time. I'd precompute, for each warehouse, the area it can reach within the hour using a routing provider, store it as a set of map cells, and invert it into cell to warehouses. A request looks up the customer's cell, a hash lookup in memory. A job rebuilds the areas every 15 minutes or so with current traffic.
+    points: [Precompute drive-time areas, "Cell → warehouses lookup", Refresh with traffic]
+    options:
+      - { level: bad, idea: "Straight-line radius from each warehouse", why: "Fast, but wrong across rivers, highways and traffic, so you promise deliveries you can't make." }
+      - { level: good, idea: "Call a routing API per request for each nearby warehouse", why: "Accurate, but it adds hundreds of ms and costs per call at thousands of requests a second." }
+      - { level: great, idea: "Precomputed drive-time areas as map cells, refreshed with traffic", why: "Accurate to within the refresh interval, and the hot path is an in-memory lookup." }
+  - id: fast-availability
+    title: Availability at 7k reads a second
+    question: Availability is called on every screen. How do you keep it under 100 ms at peak?
+    answer: Cache the summed availability per service-area cell for a few seconds in Redis, because everyone in a neighbourhood sees the same answer. Misses read from replicas with an index on warehouse and item. Orders delete the affected keys so counts drop quickly, and the TTL bounds how stale anything gets.
+    points: [Cache per cell with a short TTL, Replicas for misses, Invalidate on orders]
+    options:
+      - { level: bad, idea: "Sum stock on the primary for every request", why: "Thousands of aggregate queries a second on the same database that takes orders." }
+      - { level: good, idea: "Read replicas plus the right index", why: "Takes reads off the primary, but every request still runs the aggregate." }
+      - { level: great, idea: "Short-TTL cache per area cell over replicas", why: "Customers nearby share one cached answer, so most requests never reach a database." }
+  - id: no-oversell
+    title: Two customers, one last item
+    question: Two customers order the last bottle of oat milk at the same moment. What happens?
+    answer: The order service decrements stock in one transaction with a conditional update, qty = qty - n where qty >= n, for every line, on the warehouse's shard. If any line updates zero rows, the transaction rolls back and the customer is told which item ran out. The check constraint is a backstop. The second customer fails cleanly; nothing is oversold.
+    points: [Conditional decrement per line, One transaction for all lines, Roll back and name the missing item]
+    options:
+      - { level: bad, idea: "Read stock, check it, then write the new value", why: "Two orders read the same count and both succeed: a classic lost update." }
+      - { level: good, idea: "Lock in Redis before ordering", why: "Works, but adds a second system that can disagree with the database, for data that already lives in one place." }
+      - { level: great, idea: "Conditional decrement in one database transaction", why: "Atomic where the data lives; no extra system, and the constraint backs it up." }
+rubric:
+  requirements: [Separates browse and order paths, Staleness allowed for reads only, Single-warehouse assumption stated]
+  estimation: [Order rate, Read rate from views per order, Stock size]
+  api: [Location on both calls, Idempotency key on orders]
+  data_model: [Item versus stock, Non-negative quantity, Service areas]
+  high_level: [Area lookup, Cache plus replicas for reads, Transactional orders]
+  deep_dive: [Drive time not distance, Caching by area, Atomic decrement]
+  tradeoffs: [Stale reads caught at order, Single-warehouse limits, Shard by region]
+pitfalls:
+  - Using straight-line distance for a one-hour promise.
+  - Read-then-write stock updates.
+  - Running availability aggregates on the primary.
+levels:
+  mid: Both paths working end to end, a clear API and data model, and an atomic order with some prompting.
+  senior: Moves quickly through the basics, then owns the deep dives unprompted, drive-time areas, caching by area and atomic decrements, with the trade-offs.
+  staff: Questions the requirements (partial orders, substitutions, cross-warehouse orders), plans for regional sharding and peaks, and brings real operating experience to the trade-offs.
+reference:
+  blocks:
+    - ["shoppers", "client", 0, 220, {"label": "Shoppers", "rps": 7000, "readRatio": 0.97}]
+    - ["api_lb", "load_balancer", 260, 220, {"label": "API LB (L7)", "tech": "Envoy", "note": "Routes /availability and /orders"}]
+    - ["avail_svc", "service", 520, 100, {"label": "Availability service", "tech": "Go service", "note": "Area → cached counts → replicas", "replicas": 12}]
+    - ["order_svc", "service", 520, 360, {"label": "Order service", "tech": "Go service", "note": "Pick a warehouse, decrement in one transaction", "replicas": 3}]
+    - ["area_svc", "service", 780, 0, {"label": "Service-area lookup", "tech": "Go, H3 cells in memory", "note": "Cell → warehouses within the hour", "replicas": 4, "capacity": 5000, "latencyMs": 2}]
+    - ["avail_cache", "cache", 780, 160, {"label": "Availability cache", "tech": "Redis, key = cell, TTL 30 s", "note": "Summed counts per area", "replicas": 2, "hitRate": 0.85}]
+    - ["inv_replicas", "read_replica", 1040, 160, {"label": "Stock replicas", "tech": "Postgres streaming replicas", "note": "Cache misses", "replicas": 2}]
+    - ["inv_db", "database", 1040, 360, {"label": "Stock + orders", "tech": "Postgres, sharded by region", "note": "Orders and stock in one transaction", "replicas": 2}]
+    - ["stock_feed", "client", 520, 580, {"label": "Warehouse scanners", "rps": 300, "readRatio": 0}]
+    - ["stock_svc", "service", 780, 580, {"label": "Stock service", "tech": "Go service", "note": "Restocks, damages, counts", "replicas": 2}]
+  arrows:
+    - ["shoppers", "api_lb", "HTTPS GET /availability, POST /orders"]
+    - ["api_lb", "avail_svc", "reads", "GET /availability"]
+    - ["api_lb", "order_svc", "writes", "POST /orders"]
+    - ["avail_svc", "area_svc", "gRPC: cell → warehouses"]
+    - ["order_svc", "area_svc", "gRPC: which warehouses reach this address"]
+    - ["avail_svc", "avail_cache", "GET avail:{cell} (cache-aside)"]
+    - ["avail_svc", "inv_replicas", "miss: SUM(qty) for those warehouses"]
+    - ["order_svc", "inv_db", "txn: conditional decrement + insert order"]
+    - ["stock_feed", "stock_svc", "HTTPS stock events"]
+    - ["stock_svc", "inv_db", "UPDATE stock (restock, damage)"]
+# How to defend each block when the interviewer points at it.
+defend:
+  api_lb: {"why": "One HTTP entry that routes browsing and ordering to separate services, so a browsing spike can't slow checkout.", "alternatives": ["AWS ALB or an API gateway (Kong) with auth and rate limits."], "questions": [{"q": "Why split availability and ordering into two services?", "a": "Different load and different correctness: reads are 30x the traffic and can be stale; orders are rare and must be exact. Separate pools scale and fail independently."}]}
+  avail_svc: {"why": "Answers 'what can reach me': looks up the warehouses for the customer's cell, then returns summed counts from the cache, or from replicas on a miss.", "alternatives": [], "questions": [{"q": "What if the area service is slow?", "a": "It's an in-memory lookup, so it's fast; I'd still give it a tight timeout and keep the last-known cell → warehouses map in the availability service as a fallback."}]}
+  order_svc: {"why": "The correctness path: picks a warehouse that has every line, then decrements stock and inserts the order in one transaction, deduped by idempotency key.", "alternatives": [], "questions": [{"q": "No single warehouse has everything?", "a": "Either fail with the missing items and offer substitutes, or, if the business wants it, split the order across warehouses as separate deliveries. I'd ask which before designing for it."}, {"q": "Customer double-taps Place order?", "a": "Same Idempotency-Key, so the second request returns the first order."}]}
+  area_svc: {"why": "Holds the precomputed map of cell to warehouses that can deliver within the hour, in memory, rebuilt every 15 minutes from drive times with traffic.", "alternatives": ["PostGIS polygons queried per request: fine at lower scale, slower than a hash lookup."], "questions": [{"q": "How do you build the areas?", "a": "For each warehouse, ask a routing provider for its one-hour drive-time area, cover it with H3 cells, and invert to cell → warehouses. A job refreshes it as traffic changes."}]}
+  avail_cache: {"why": "Customers in the same neighbourhood get the same answer, so cache the summed availability per cell for about 30 seconds.", "alternatives": ["Cache per warehouse and sum in the service: smaller keys, more lookups per request."], "questions": [{"q": "Counts are stale for 30 seconds?", "a": "Fine for browsing; ordering re-checks on the primary. Orders also delete the affected cells' keys so popular items update faster than the TTL."}]}
+  inv_replicas: {"why": "Cache misses read from replicas so the primary only handles orders and stock changes.", "alternatives": [], "questions": [{"q": "Replica lag shows stock that just sold?", "a": "Possible for a moment; the order transaction on the primary is the real check, and the customer gets a clear out-of-stock with a substitute."}]}
+  inv_db: {"why": "Stock and orders live together so an order is one local transaction: conditional decrements for every line plus the order insert. Sharded by region so each order stays on one shard.", "alternatives": ["DynamoDB with a transaction per order: works, but aggregates for availability get harder."], "questions": [{"q": "Why shard by region?", "a": "An order only touches warehouses in one region, so its transaction stays on one shard, and regions spread the load evenly."}, {"q": "Ten million rows, does it even need sharding?", "a": "Not for size; one Postgres holds it. Sharding by region is for write isolation and blast radius as we grow, and I'd say so."}]}
+  stock_svc: {"why": "Warehouses send restocks, damages and count corrections; this service applies them to stock and clears affected cache cells.", "alternatives": [], "questions": [{"q": "A recount says there are fewer than we think?", "a": "Apply it as a correction; if stock goes below what's already ordered, flag those orders for the warehouse to substitute."}]}

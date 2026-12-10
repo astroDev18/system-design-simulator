@@ -1,0 +1,124 @@
+id: live-odds
+title: Live odds to millions of clients
+difficulty: hard
+tags: [streaming, kafka, websockets, low-latency]
+prompt: Design the system that pushes live in-play odds for sporting events to millions of connected users and accepts bets against those odds during a match.
+requirements:
+  functional:
+    - Trading systems publish odds changes for markets (e.g. next goal, match winner) many times a second during a match.
+    - Connected users see odds for the markets they're viewing update in real time.
+    - Users place bets at the odds they see; a bet is accepted only if those odds are still valid.
+  non_functional:
+    - Odds reach clients in well under a second; stale odds are a financial risk.
+    - Peaks of millions of concurrent viewers during big matches (World Cup final, Super Bowl).
+    - Bet acceptance is correct and auditable; never accept a bet on suspended or changed odds without the user's consent.
+  out_of_scope:
+    - How traders compute odds; settlement after the match (mention it).
+estimates:
+  - { label: Viewers, value: "~5M concurrent at a big event" }
+  - { label: Odds updates, value: "~10k markets live × a few updates/s ≈ 30k updates/s in" }
+  - { label: Fan-out, value: "popular market × 1M viewers: millions of pushes/s out; batch/conflate per client" }
+  - { label: Bets, value: "~5k bets/s peak, in bursts after goals" }
+api:
+  - "WebSocket: subscribe {market_ids} / unsubscribe; server pushes {market_id, selection, odds, version}"
+  - "POST /bets {market_id, selection, stake, odds, odds_version} + Idempotency-Key → accepted | rejected(odds_changed, new_odds) | pending(in-play delay)"
+data_model:
+  - "Kafka topic odds-updates, partitioned by market_id (ordering per market)"
+  - "Current odds per market in an in-memory store (Redis), with a version number"
+  - "bets: id, user_id, market_id, selection, stake, odds, odds_version, status — in a relational DB, ledger entries for the stake"
+steps:
+  - phase: requirements
+    title: Two very different paths
+    say: Split the problem into two paths. A broadcast path, odds out to millions of viewers, which needs latency and fan-out. And a transaction path, bets in, which needs correctness. Clarify peak viewers and that odds can be suspended during dangerous moments, like a penalty.
+    points: [Broadcast path (fan-out), Bet path (correctness), Market suspension]
+  - phase: estimation
+    title: Fan-out dominates
+    say: Tens of thousands of odds updates a second come in, which is easy. Going out is the problem, one update times a million viewers of that market. That's why we conflate, sending each client only the latest odds every hundred milliseconds or so, and why connection servers are the scaling unit.
+    points: ["~30k updates/s in", Millions of pushes/s out, Conflate per client]
+  - phase: api
+    title: Subscribe, then bet with a version
+    say: Clients subscribe over a WebSocket to the markets on screen. Every odds message carries a version. A bet includes the odds and version the user saw, so the server can tell if they've changed.
+    points: [Subscribe per market, Versioned odds, Bet carries odds_version]
+  - phase: data_model
+    title: Log, current state, bets
+    say: Odds updates flow through Kafka partitioned by market, so each market's updates stay in order. The current odds and version per market sit in Redis for fast checks. Bets go to a relational database with ledger entries for the stake.
+    points: [Kafka partitioned by market, Current odds in Redis, Bets in an ACID DB]
+  - phase: high_level
+    title: Pub/sub out, checked bets in
+    say: Trading publishes to Kafka. A fan-out tier consumes it, updates the current odds in Redis, and pushes to the connection servers holding subscribers for that market. For bets, the bet service checks the submitted version against Redis, reserves the stake and writes the bet, all idempotently.
+    points: [Kafka → fan-out → WebSocket servers, Redis current odds, Bet service validates version]
+    reveal: [viewers, conn_lb, api_lb, ws, trading, odds_kafka, processor, odds_bus, odds_cache, bet_svc, bets_db]
+  - phase: deep_dive
+    title: Accepting a bet against moving odds
+    say: The key deep dive. Odds may change between what the user saw and when the bet arrives. We compare versions. Same version, accept. Different, reject with the new odds, or accept if the user opted into "accept better odds". In-play bets often get a short delay before acceptance to protect against courtsiding.
+    points: [Version check, Accept better odds option, In-play delay]
+  - phase: tradeoffs
+    title: Wrap up
+    say: Name the trade-offs. Conflation drops intermediate prices to protect clients and servers. Partitioning by market gives order per market but a hot market lands on one partition. And the bet path chooses correctness over availability; suspend the market rather than accept bad bets.
+    points: [Conflation, Hot partitions, Suspend rather than risk]
+deep_dives:
+  - id: fanout
+    title: Fan-out to millions
+    question: One market has a million viewers and the odds change 5 times a second. How do you push that?
+    answer: Each WebSocket server subscribes only to the markets its connected clients care about, so the fan-out is spread across hundreds of servers, each pushing to its own few thousand clients. Updates are conflated, so a client gets the latest price per market on a short tick rather than every intermediate one, and messages are small deltas.
+    points: [Servers subscribe per market, Conflate on a tick, Small deltas]
+    try: Push traffic ×5 and see which tier saturates first.
+  - id: ordering
+    title: Ordering and staleness
+    question: How do you make sure a client never shows older odds after newer ones?
+    answer: Kafka partitions by market id so updates for one market are ordered. Every update carries a version, and both the server and client drop anything with a lower version than what they already have, which also handles reconnects and duplicate delivery.
+    points: [Partition by market, Monotonic version, Drop older versions]
+  - id: bet-accept
+    title: Bet acceptance
+    question: A goal is scored, odds move, and 50,000 bets arrive at the old price. What happens?
+    answer: Trading suspends the market the moment the goal happens, which is itself an odds message. Bets arriving with the old version are rejected with the new price, or the user's "accept any odds" preference applies. The check and the stake reservation are one idempotent transaction, and the burst is absorbed by scaling the bet service horizontally.
+    points: [Suspend on events, Version check, Idempotent stake reservation]
+rubric:
+  requirements: [Separates broadcast and bet paths, Peak concurrency, Suspension]
+  estimation: [Inbound vs outbound rates, Fan-out math, Conflation]
+  api: [Subscription model, Versioned odds in bet request]
+  data_model: [Log partitioned by market, Current-state store, Transactional bets]
+  high_level: [Pub/sub fan-out tier, Stateful connection servers, Bet validation]
+  deep_dive: [Version check on bets, Fan-out strategy, Ordering]
+  tradeoffs: [Conflation, Hot markets, Correctness over availability for bets]
+pitfalls:
+  - Pushing every update to every client.
+  - Accepting bets without checking odds versions.
+  - Treating both paths with the same consistency model.
+reference:
+  blocks:
+    - ["viewers", "client", 0, 220, {"label": "Viewers", "rps": 40000, "readRatio": 0.9}]
+    - ["conn_lb", "load_balancer", 260, 100, {"label": "Connection LB (L4)", "tech": "AWS NLB", "note": "Spreads new WebSocket connections; passes bytes through", "capacity": 100000}]
+    - ["api_lb", "load_balancer", 260, 340, {"label": "API LB (L7)", "tech": "Envoy", "note": "Routes /bets, retries, per-user rate limits", "capacity": 50000}]
+    - ["ws", "service", 520, 100, {"label": "WebSocket gateways", "tech": "Go, ~50k sockets per box", "note": "Hold sockets, subscribe per market, conflate, push", "replicas": 100, "capacity": 1000, "latencyMs": 5}]
+    - ["bet_svc", "service", 520, 340, {"label": "Bet service", "tech": "Go service", "note": "Version check + stake reservation, idempotent", "replicas": 10}]
+    - ["bets_db", "database", 780, 420, {"label": "Bets DB", "tech": "Postgres, sharded by user_id", "note": "Bet + stake reservation in one transaction", "replicas": 3, "capacity": 8000}]
+    - ["odds_cache", "database", 780, 220, {"label": "Current odds", "tech": "Redis Cluster", "note": "Latest price + version per market", "replicas": 3, "capacity": 100000, "latencyMs": 1}]
+    - ["trading", "client", 0, 580, {"label": "Trading systems", "rps": 30000, "readRatio": 0}]
+    - ["odds_kafka", "queue", 260, 580, {"label": "odds-updates", "tech": "Kafka, keyed by market_id", "note": "Durable, ordered log of every price"}]
+    - ["processor", "worker", 520, 580, {"label": "Odds processor", "tech": "Go consumer group", "note": "Writes current odds, publishes one delta per market", "replicas": 24, "capacity": 2000, "latencyMs": 5}]
+    - ["odds_bus", "queue", 780, 580, {"label": "Per-market channels", "tech": "Redis Pub/Sub (or NATS)", "note": "Gateways subscribe only to markets their clients watch"}]
+  arrows:
+    - ["viewers", "conn_lb", "reads", "WSS: subscribe, receive odds"]
+    - ["viewers", "api_lb", "writes", "HTTPS POST /bets + Idempotency-Key"]
+    - ["conn_lb", "ws", "TCP pass-through (WebSocket)"]
+    - ["api_lb", "bet_svc", "HTTP/2 /bets"]
+    - ["ws", "odds_cache", "reads", "GET snapshot on subscribe"]
+    - ["bet_svc", "odds_cache", "reads", "GET odds version"]
+    - ["bet_svc", "bets_db", "SQL txn: reserve stake + insert bet"]
+    - ["trading", "odds_kafka", "produce (key = market_id)"]
+    - ["odds_kafka", "processor", "consumer group, ordered per partition"]
+    - ["processor", "odds_cache", "SET odds + version"]
+    - ["processor", "odds_bus", "PUBLISH market:{id} delta"]
+    - ["odds_bus", "ws", "SUBSCRIBE watched markets"]
+# How to defend each block when the interviewer points at it.
+defend:
+  conn_lb: {"why": "WebSockets are long-lived TCP connections. An L4 load balancer only spreads new connections and passes bytes through, so it's cheap at millions of connections and adds almost no latency.", "alternatives": ["An L7 proxy (Envoy, HAProxy, NGINX, AWS ALB) also proxies WebSockets through the HTTP Upgrade; use it if you need path routing or auth at the edge.", "A managed edge (Cloudflare) in front for DDoS protection."], "questions": [{"q": "Why an L4 here and an L7 for bets?", "a": "They're two separate paths, not two hops in a row. Sockets only need connections spread evenly, so L4. Bets are short HTTP calls where I want routing, retries and per-user limits, so L7. Envoy could do both; I keep them separate so a reconnect storm can't starve bets."}, {"q": "Can HAProxy do WebSockets?", "a": "Yes. HAProxy, Envoy, NGINX and ALB all handle the HTTP Upgrade and then proxy the socket. The choice is about features and what the team already runs, not WebSocket support."}, {"q": "A gateway dies. What happens to its connections?", "a": "They drop. Clients reconnect with backoff and jitter, the LB spreads them over healthy gateways, and each client re-subscribes and gets a snapshot with versions, so nothing stays stale."}]}
+  api_lb: {"why": "Bets are short HTTPS requests. An L7 proxy routes /bets to the bet service, retries safely because bets carry an idempotency key, and enforces per-user rate limits.", "alternatives": ["AWS ALB or an API gateway (Kong) if you'd rather it be managed.", "HAProxy or NGINX in HTTP mode."], "questions": [{"q": "Is retrying a bet safe?", "a": "Only because each bet carries an Idempotency-Key. The bet service stores the key with the result, so a retry gets the first result back instead of placing a second bet."}]}
+  ws: {"why": "Holds the sockets and nothing else: tracks which markets each client watches, subscribes to those channels, conflates updates per client on a ~100 ms tick, and writes them out. Keeping it dumb means it scales by connection count.", "alternatives": ["Managed WebSockets (AWS API Gateway, Ably, Pusher): less to run, expensive at millions of connections.", "Server-Sent Events, since odds only flow down and bets go over HTTP anyway."], "questions": [{"q": "How does an update reach the right socket?", "a": "Each gateway subscribes to a channel per market that at least one of its clients watches. The processor publishes each update once per market, every gateway with watchers gets it and fans out locally. A market with a million viewers is one publish, about a hundred gateway deliveries, then local writes."}, {"q": "How many gateways?", "a": "An idle-ish socket costs little in Go or Netty; I'd plan around 50k per box and load test it. Five million viewers is about 100 boxes, plus spare for losing one and for deploys."}, {"q": "What about a slow client?", "a": "Each client has a small bounded buffer. Because odds are latest-value-wins, I keep only the newest price per market and drop older ones. If it still can't keep up, disconnect it and let it resync."}]}
+  bet_svc: {"why": "The correctness path: checks the submitted odds version against Redis, reserves the stake and writes the bet in one transaction, idempotently. It's separate from the gateways so a viewer spike can't slow bets down.", "alternatives": ["Bets over the WebSocket: one less connection, but you lose HTTP's retry and idempotency tooling and mix two very different scaling profiles."], "questions": [{"q": "Odds change between your check and the insert?", "a": "Trading suspends the market first on any big event, which is itself an odds message. In-play bets also wait a short delay of a few seconds and are re-checked against the current version before they're accepted."}, {"q": "50,000 bets land right after a goal?", "a": "The market is suspended, so bets carrying the old version are rejected with the new price. The service scales out, and the DB is sharded by user so the burst spreads across shards."}]}
+  bets_db: {"why": "Bets move money, so ACID: the stake reservation and the bet row commit together. Sharded by user_id so a user's balance and bets live on one shard and stay one local transaction.", "alternatives": ["CockroachDB or Spanner for distributed SQL without managing shards.", "DynamoDB with conditional writes: possible, but multi-item transactions and ledger queries are harder."], "questions": [{"q": "Why shard by user, not by market?", "a": "The transaction is one user's balance plus their bet, so it must be single-shard. Sharding by market would put a hot market's burst on one shard and make every bet cross-shard."}]}
+  odds_cache: {"why": "Current price and version for every live market, read on every subscribe (snapshot) and every bet (version check). In memory because both need sub-millisecond reads.", "alternatives": ["Each gateway keeps all markets in memory: fast, but every gateway needs everything and a restart loses it."], "questions": [{"q": "What if Redis fails?", "a": "Each shard has a replica that's promoted automatically. Meanwhile I'd suspend betting on affected markets rather than accept unchecked bets. The data can be rebuilt by replaying Kafka from a recent offset."}]}
+  odds_kafka: {"why": "A durable, ordered log of every odds change, keyed by market_id so each market's updates stay in order. Gives replay, an audit trail of what price was live when a bet came in, and room for new consumers like risk and settlement.", "alternatives": ["Kinesis or GCP Pub/Sub: the same model, managed.", "Writing straight to Redis: simpler, but no audit trail and no replay."], "questions": [{"q": "Why not skip Kafka?", "a": "Audit. For a disputed bet I need to prove what the price and version were at that moment; the log is that record."}, {"q": "A hot market on one partition?", "a": "One market is a few updates a second, which a partition handles easily. The real risk is skew across many hot markets, so hash by market_id over enough partitions and alert on per-partition lag."}]}
+  processor: {"why": "Consumes the log in order per market, writes the current odds and version to Redis, conflates bursts, and publishes one delta per market to the channels.", "alternatives": ["Kafka Streams or Flink if processing grows (suspensions, derived markets)."], "questions": [{"q": "It crashes mid-batch?", "a": "It commits Kafka offsets only after writing Redis and publishing. On restart it replays from the last commit; duplicates are harmless because anything not newer than the stored version is dropped."}]}
+  odds_bus: {"why": "Fan-out between the processor and the gateways: one channel per market, and gateways subscribe only to the markets their clients watch. Fire-and-forget is fine because every message carries a version and clients resync from the snapshot.", "alternatives": ["NATS: built for this, a subject per market, very low latency.", "Gateways reading Kafka directly: each would read every partition, which is a lot of wasted reads across a hundred gateways. Kafka stays the durable log behind this."], "questions": [{"q": "Redis Pub/Sub drops messages for slow or disconnected subscribers. Is that OK?", "a": "Here, yes. Odds are latest-value-wins: a missed update is replaced by the next one within milliseconds, and a reconnecting gateway reads the snapshot. I'd never use it for bets."}]}

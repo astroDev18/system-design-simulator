@@ -1,0 +1,148 @@
+id: instagram
+title: "Photo sharing feed (Instagram)"
+difficulty: medium
+tags: ["fan-out", "large blobs"]
+names: ["instagram", "pinterest", "flickr", "vsco"]
+keywords: ["photos", "photo", "images", "post", "feed", "follow", "followers", "likes", "timeline", "upload"]
+prompt: "Design a service where people post photos and see a feed of recent posts from the accounts they follow."
+patterns: ["pattern-scaling-reads", "pattern-large-blobs", "concept-caching"]
+core_entities:
+  - "User"
+  - "Post: photo URL, caption, author, created_at"
+  - "Follow: follower → followee"
+  - "Feed: precomputed list of post ids per user"
+  - "Media: the image and its resized variants"
+requirements:
+  functional:
+    - "Post a photo with a caption."
+    - "Follow other users."
+    - "See a feed of posts from people I follow, newest first."
+  non_functional:
+    - "Feed loads in under ~300 ms."
+    - "Very read-heavy: feeds are read far more than posts are written."
+    - "Eventual consistency is fine; a post can take a few seconds to show up."
+    - "Handle celebrities with millions of followers."
+  out_of_scope:
+    - "Stories, comments, likes counters, ranking (keep chronological), DMs."
+estimates:
+  - { label: "Users", value: "~500M DAU; ~100M posts/day ≈ 1.2k posts/s" }
+  - { label: "Feed reads", value: "~10 feed loads per user per day ≈ 60k reads/s" }
+  - { label: "Media", value: "100M × ~2 MB with variants ≈ 200 TB/day of images" }
+api:
+  - "POST /posts/upload-url → presigned S3 URL"
+  - "POST /posts {media_key, caption} → post"
+  - "POST /follows/{user_id}"
+  - "GET /feed?cursor → posts"
+data_model:
+  - "posts: id (time-sortable), author_id, media_key, caption, created_at"
+  - "follows: follower_id, followee_id (both directions indexed)"
+  - "feeds (Redis): feed:{user_id} → sorted set of post ids, capped at ~500"
+  - "Images in S3 with resized variants, served via CDN"
+steps:
+  - phase: requirements
+    title: "Post, follow, feed"
+    say: "Post a photo, follow people, and read a chronological feed. It's extremely read-heavy, a few seconds of delay is fine, and celebrities with huge follower counts are the twist."
+    points: ["Post / follow / feed", "Read-heavy", "Celebrities"]
+  - phase: estimation
+    title: "Reads dominate"
+    say: "Around a thousand posts a second but sixty thousand feed loads a second, so the design is about making feed reads cheap. Images are hundreds of terabytes a day and go to object storage behind a CDN."
+    points: ["~1k posts/s", "~60k feed reads/s", "~200 TB/day images"]
+  - phase: api
+    title: "Presigned upload, then post"
+    say: "The client gets a presigned URL and uploads the image straight to S3, then creates the post with the media key. The feed endpoint is cursor-paginated."
+    points: ["Presigned image upload", "Post references media_key", "Cursor pagination"]
+  - phase: data_model
+    title: "Posts, follows, precomputed feeds"
+    say: "Posts and follows in a database; a precomputed feed per user in Redis as a sorted set of post ids, capped at a few hundred. Images in S3 with resized variants."
+    points: ["Time-sortable post ids", "Follow graph", "Feed sorted sets in Redis"]
+  - phase: high_level
+    title: "Write fan-out to feed caches"
+    say: "Uploads go straight to S3 and a worker resizes them. Creating a post writes the database and publishes an event; fan-out workers push the post id into each follower's feed in Redis. Reading the feed is one Redis read plus a batch fetch of post details from a cache, with images from the CDN."
+    points: ["Fan-out on write", "Feed = Redis sorted set", "CDN for images"]
+    reveal: [users, cdn, media, lb, api, feed_cache, posts_db, events, fanout]
+  - phase: deep_dive
+    title: "Celebrities, images, and feed reads"
+    say: "Deep dives: the hybrid fan-out for celebrities, the image pipeline, and keeping feed reads fast."
+    points: ["Hybrid push/pull", "Resize + CDN", "Hydrate from cache"]
+  - phase: tradeoffs
+    title: "Wrap up"
+    say: "Fan-out on write makes reads cheap but writes amplified; celebrities are pulled at read time instead. Feeds are eventually consistent. And capping feeds trades deep scrolling for memory."
+    points: ["Write amplification for cheap reads", "Hybrid for celebrities", "Capped feeds"]
+deep_dives:
+  - id: celebrity
+    title: "Celebrities and fan-out"
+    question: "A celebrity with 100 million followers posts. What happens?"
+    asks: ["How do you handle users with millions of followers?", "Fan-out on write or on read?", "Push or pull for the feed?"]
+    answer: "Fan-out on write would mean a hundred million Redis writes for one post. So it's hybrid: normal users' posts are pushed into followers' feeds, but accounts above a follower threshold aren't fanned out. At read time, the feed merges the precomputed list with recent posts from the few celebrities the user follows, fetched from a cache of each celebrity's latest posts."
+    points: ["Push for normal accounts", "Pull for celebrities at read time", "Merge on read"]
+    options:
+      - { level: bad, idea: "Fan out every post to every follower", why: "One celebrity post is a hundred million writes and minutes of lag." }
+      - { level: good, idea: "Fan out on read for everyone", why: "Simple writes, but every feed load queries hundreds of accounts." }
+      - { level: great, idea: "Hybrid: push for most, pull for celebrities", why: "Cheap reads for almost everyone and bounded write amplification." }
+  - id: images
+    title: "Image upload and delivery"
+    question: "How do photos get from the phone to everyone's feed quickly?"
+    asks: ["How do you store and serve images?", "Where do the photos live?"]
+    answer: "The phone uploads straight to S3 with a presigned URL. An upload event triggers a worker that makes resized variants, thumbnails and a few widths, also in S3. Feeds reference the image key, and clients load the right variant through a CDN, so our servers never touch image bytes."
+    points: ["Presigned direct upload", "Resize to variants", "CDN delivery"]
+    options:
+      - { level: bad, idea: "Upload through the API and store in the database", why: "Huge rows and servers tied up moving bytes." }
+      - { level: good, idea: "S3 behind the API servers", why: "Durable, but servers still proxy every image." }
+      - { level: great, idea: "Presigned uploads, async variants, CDN delivery", why: "Servers handle only metadata; the edge serves images." }
+  - id: feed-read
+    title: "Fast feed reads"
+    question: "How does the feed load in under 300 milliseconds?"
+    asks: ["What happens when I open the app?", "How do you paginate the feed?"]
+    answer: "One ZREVRANGE on the user's feed sorted set gives the next page of post ids, a batch get on the post cache hydrates them, and images come from the CDN. The cursor is the last post id, which is time-sortable, so pages are stable as new posts arrive. Users who haven't opened the app in weeks get their feed rebuilt on demand rather than kept warm."
+    points: ["Feed ids from Redis", "Batch hydrate from cache", "Cursor = last post id", "Rebuild for inactive users"]
+    options:
+      - { level: bad, idea: "SQL join follows to posts ordered by time", why: "Huge scans for anyone following many accounts." }
+      - { level: good, idea: "Cache the joined feed per user", why: "Fast until anything changes, then the whole feed must be recomputed." }
+      - { level: great, idea: "Precomputed id lists plus a shared post cache", why: "Each read is two cache calls and updates are tiny." }
+rubric:
+  requirements: ["Post / follow / feed", "Read-heavy", "Celebrities"]
+  estimation: ["~1k posts/s", "~60k feed reads/s", "~200 TB/day images"]
+  api: ["Presigned image upload", "Post references media_key", "Cursor pagination"]
+  data_model: ["Time-sortable post ids", "Follow graph", "Feed sorted sets in Redis"]
+  high_level: ["Fan-out on write", "Feed = Redis sorted set", "CDN for images"]
+  deep_dive: ["Hybrid push/pull", "Resize + CDN", "Hydrate from cache"]
+  tradeoffs: ["Write amplification for cheap reads", "Hybrid for celebrities", "Capped feeds"]
+pitfalls:
+  - "Joining follows and posts at read time."
+  - "Fanning out celebrity posts to every follower."
+  - "Serving images from app servers."
+levels:
+  mid: "Posts, follows and a feed that works, images in object storage."
+  senior: "Precomputed feeds with fan-out on write and the celebrity hybrid, CDN images, cursor pagination."
+  staff: "Ranking, inactive-user handling, cost of feed memory, and multi-region feeds."
+reference:
+  blocks:
+    - ["users", "client", 0, 0, {"label": "App users", "rps": 60000, "readRatio": 0.98}]
+    - ["cdn", "cdn", 260, 0, {"label": "Image CDN", "tech": "CloudFront", "note": "Resized variants at the edge", "hitRate": 0.9}]
+    - ["media", "object_storage", 520, 0, {"label": "Media store", "tech": "S3", "note": "Originals and resized variants"}]
+    - ["lb", "load_balancer", 260, 150, {"label": "API LB (L7)", "tech": "Envoy"}]
+    - ["api","service",520,150,{"label":"Post + feed service","tech":"Go service","note":"Create posts, read feeds","replicas":100}]
+    - ["feed_cache", "cache", 1300, 0, {"label": "Feeds + post cache", "tech": "Redis Cluster", "note": "feed:{user} sorted sets, post:{id}", "hitRate": 0.95}]
+    - ["posts_db","database",780,0,{"label":"Posts + follows","tech":"Cassandra (posts), Postgres (follows)","replicas":2}]
+    - ["events", "queue", 780, 150, {"label": "new-posts", "tech": "Kafka, key = author_id"}]
+    - ["fanout","worker",1040,0,{"label":"Fan-out workers","tech":"Go consumer group","note":"Push post id into followers' feeds; skip celebrities","replicas":5}]
+  arrows:
+    - ["users", "cdn", "reads", "GET image variants"]
+    - ["cdn", "media", "miss: fetch variant"]
+    - ["users", "lb", "HTTPS /feed, /posts"]
+    - ["lb", "api", "/feed, /posts"]
+    - ["api", "feed_cache", "ZREVRANGE feed + MGET posts"]
+    - ["api", "posts_db", "insert post, follows, misses"]
+    - ["api", "events", "writes", "publish new post"]
+    - ["events", "fanout", "consumer group"]
+    - ["fanout", "feed_cache", "ZADD into each follower's feed"]
+# How to defend each block when the interviewer points at it.
+defend:
+  cdn: {"why": "Images are immutable and read millions of times, so the edge serves them.", "alternatives": ["Fastly, Cloudflare Images."], "questions": [{"q": "How do you serve the right size?", "a": "The client asks for a width; we pre-generate a few standard sizes so every request is a cache hit."}]}
+  media: {"why": "Durable, cheap storage for originals and variants; the CDN's origin.", "alternatives": ["GCS."], "questions": [{"q": "When are variants made?", "a": "A worker triggered by the upload event resizes right away, before the post is visible."}]}
+  lb: {"why": "One HTTP entry for the app's API.", "alternatives": ["AWS ALB."], "questions": [{"q": "Do uploads pass through it?", "a": "No, presigned URLs send image bytes straight to S3."}]}
+  api: {"why": "Creates posts and reads feeds by merging the precomputed list with celebrity posts.", "alternatives": [], "questions": [{"q": "Where does the celebrity merge happen?", "a": "In this service at read time: precomputed ids plus the latest posts of followed celebrities, sorted by id."}]}
+  feed_cache: {"why": "Feeds as capped sorted sets and post details by id; nearly every read is served here.", "alternatives": ["Memcached for post objects only."], "questions": [{"q": "How big is that in memory?", "a": "500M users × 500 ids × 8 bytes is about 2 TB, so I keep feeds only for active users and rebuild the rest on demand."}]}
+  posts_db: {"why": "Posts in a wide-column store for write volume, follows in a relational DB with both directions indexed.", "alternatives": ["DynamoDB for both."], "questions": [{"q": "How do you list someone's followers fast?", "a": "A follows table indexed by followee, read in pages by the fan-out workers."}]}
+  events: {"why": "A post event decouples posting from the slow fan-out.", "alternatives": ["SQS."], "questions": [{"q": "Ordering?", "a": "Keyed by author so one author's posts fan out in order."}]}
+  fanout: {"why": "Writes the post id into each follower's feed, in batches, skipping celebrity authors.", "alternatives": [], "questions": [{"q": "Fan-out falls behind?", "a": "Feeds are a few seconds stale; add consumers and watch lag; the author's own feed is updated synchronously."}]}

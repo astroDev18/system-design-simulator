@@ -1,0 +1,100 @@
+id: rate-limiter
+title: Distributed rate limiter
+difficulty: medium
+tags: [redis, algorithms, consistency]
+prompt: Design a rate limiter for a public API that allows each client a fixed number of requests per time window across many API servers.
+requirements:
+  functional:
+    - Limit each API key (or user / IP) to N requests per window, with per-endpoint rules.
+    - Rejected requests get HTTP 429 with a Retry-After header.
+  non_functional:
+    - Adds under a few milliseconds to every request.
+    - Correct across many API servers (a client can't get N per server).
+    - If the limiter itself fails, the API keeps working (fail open) unless told otherwise.
+  out_of_scope:
+    - Billing and quotas per month (mention as a related, slower system).
+estimates:
+  - { label: Traffic, value: "~1M API keys, 50k requests/s peak" }
+  - { label: Checks, value: "one limiter check per request = 50k/s" }
+  - { label: State, value: "1M keys × a few counters × ~100 B ≈ a few hundred MB: fits in Redis memory" }
+api:
+  - "Internal: allow(key, rule) → {allowed, remaining, reset_at}"
+  - "Responses carry X-RateLimit-Remaining and, on 429, Retry-After"
+data_model:
+  - "Redis key per (api_key, rule, window): counter with a TTL (fixed or sliding window counter)"
+  - "Or a token bucket per key: {tokens, last_refill} updated atomically in a Lua script"
+  - "Rules in config: endpoint pattern → limit, window, burst"
+steps:
+  - phase: requirements
+    title: What and where
+    say: First, who's being limited, by what key, and at what granularity. Per API key per endpoint is typical. Then where it runs, in the gateway or as a library in each service. And what happens if it's down; for most APIs, fail open.
+    points: ["Key: API key / user / IP", Per-endpoint rules, Fail open vs fail closed]
+  - phase: estimation
+    title: Size it
+    say: Fifty thousand requests a second means fifty thousand limiter checks a second, each needing to be a millisecond or two. The state is tiny, a few hundred megabytes, so it fits comfortably in Redis memory.
+    points: ["50k checks/s", "State fits in memory"]
+  - phase: api
+    title: One check
+    say: The limiter exposes one internal call, allow, that returns allowed or not plus how many remain and when the window resets. The API turns a no into a four twenty-nine with Retry-After.
+    points: ["allow(key, rule)", "429 + Retry-After"]
+  - phase: data_model
+    title: Counters in Redis
+    say: State lives in Redis keyed by client and rule. A sliding window counter or a token bucket both work; the important part is updating it atomically, with INCR and EXPIRE or a small Lua script, so two servers can't both read the same count.
+    points: [Key per client+rule, Atomic update (INCR / Lua), TTL cleans up]
+  - phase: high_level
+    title: Gateway + shared Redis
+    say: Requests hit the gateway, which checks the shared Redis limiter before forwarding to the API. Because every gateway shares the same counters, the limit holds across servers.
+    points: [Check in the gateway, Shared Redis so limits are global, Rules loaded from config]
+    reveal: [clients, gateway, limiter, api]
+  - phase: deep_dive
+    title: Choosing the algorithm
+    say: Fixed windows are simple but allow a double burst at the boundary. Sliding window logs are exact but store every timestamp. Sliding window counters approximate well with two counters. Token buckets allow controlled bursts and are what most gateways use.
+    points: [Fixed window, Sliding log, Sliding counter, Token bucket]
+  - phase: tradeoffs
+    title: Wrap up
+    say: Trade-offs to name. A Redis round trip on every request, which you can cut with local pre-counting and periodic sync at the cost of slight overshoot. Fail open versus closed. And hot keys from one abusive client hitting one Redis shard.
+    points: [Accuracy vs latency (local counters), Fail open, Hot keys]
+deep_dives:
+  - id: algorithms
+    title: Which algorithm
+    question: Fixed window, sliding window or token bucket, which and why?
+    answer: Token bucket for an API, because it allows short bursts up to the bucket size while holding the average rate. Fixed window is the simplest but a client can send double the limit across a window boundary. A sliding window counter, weighting the previous window, fixes that with only two counters per key.
+    points: [Token bucket allows bursts, Fixed window boundary burst, Sliding counter is a cheap fix]
+  - id: atomic
+    title: Race conditions
+    question: Two API servers check the same key at the same moment. How do you avoid letting both through at the limit?
+    answer: Make the read-and-update one atomic operation in Redis. INCR returns the new count atomically, so each server sees a distinct value. For a token bucket, I run the refill-and-take logic in a Lua script, which Redis executes atomically.
+    points: [INCR is atomic, Lua script for token bucket, No read-then-write from the app]
+  - id: failure
+    title: Limiter outage
+    question: Redis goes down. What happens to the API?
+    answer: I'd fail open with a short timeout, so an outage of the limiter doesn't become an outage of the API, and alert on it. For endpoints where abuse is costly, like login or SMS sending, I'd fail closed or fall back to a local in-memory limit per server.
+    points: [Fail open by default, Fail closed for sensitive endpoints, Local fallback limits]
+    try: Take the limiter down. The simulator fails those requests, which is fail-closed behavior; that's the outage you avoid by failing open.
+rubric:
+  requirements: [Names the limiting key and granularity, Raises fail-open vs fail-closed]
+  estimation: [Checks per second, State fits in memory]
+  api: [An allow call, 429 with Retry-After]
+  data_model: [Counters keyed by client and rule, Atomic updates, TTL]
+  high_level: [Shared store so limits hold across servers, Where the check runs]
+  deep_dive: [Compares at least two algorithms correctly, Explains the race and the atomic fix]
+  tradeoffs: [Latency vs accuracy, Failure behavior, Hot keys]
+pitfalls:
+  - Per-server in-memory counters presented as a global limit.
+  - Read-then-write from the app without atomicity.
+  - Never saying what happens when the limiter is down.
+reference:
+  blocks:
+    - ["clients", "client", 0, 140, {"label": "API clients", "rps": 20000, "readRatio": 0.7}]
+    - ["gateway", "service", 300, 140, {"label": "API gateway", "tech": "Envoy (rate-limit filter) or Kong", "note": "Checks the limit before forwarding", "replicas": 32}]
+    - ["limiter", "database", 610, 20, {"label": "Limiter store", "tech": "Redis Cluster + Lua script", "note": "One atomic check-and-decrement per request", "replicas": 3, "capacity": 100000, "latencyMs": 1}]
+    - ["api", "service", 610, 260, {"label": "API", "tech": "Go services", "note": "Only sees allowed requests", "replicas": 30}]
+  arrows:
+    - ["clients", "gateway", "HTTPS + API key"]
+    - ["gateway", "limiter", "EVALSHA token bucket per key"]
+    - ["gateway", "api", "forward if allowed, else 429 + Retry-After"]
+# How to defend each block when the interviewer points at it.
+defend:
+  gateway: {"why": "Every request already passes through the gateway, so checking the limit there protects all services without each one re-implementing it.", "alternatives": ["A library in each service: no extra hop, but every team must adopt it and limits drift."], "questions": [{"q": "Is there a load balancer in front?", "a": "Yes, an L4/L7 LB or DNS spreads clients over gateway replicas; I left it off to keep the board on the limiter."}, {"q": "Redis is down?", "a": "Fail open for most APIs (serve without limiting, alert), fail closed for abuse-prone endpoints like login."}]}
+  limiter: {"why": "Shared counters in Redis so the limit holds across all gateway replicas. A Lua script does read-refill-decrement atomically, so two gateways can't both spend the last token.", "alternatives": ["Local in-memory buckets per gateway: no network hop, but the limit becomes N times looser with N gateways."], "questions": [{"q": "Why Lua and not GET then SET?", "a": "GET-then-SET is a race; two gateways read the same count. The script runs atomically in Redis."}, {"q": "Cross-region?", "a": "Limit per region with a share of the global quota; exact global limits would need a cross-region round trip per request."}]}
+  api: {"why": "The real services, which only see requests within limits.", "alternatives": [], "questions": [{"q": "What does the client see when limited?", "a": "429 with Retry-After and X-RateLimit-Remaining headers, so well-behaved clients back off."}]}

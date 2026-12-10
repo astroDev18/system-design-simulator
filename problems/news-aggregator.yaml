@@ -1,0 +1,144 @@
+id: news-aggregator
+title: "News aggregator (Google News)"
+difficulty: medium
+tags: ["crawling", "feeds"]
+names: ["google news", "news aggregator", "apple news", "flipboard"]
+keywords: ["news", "articles", "publishers", "headlines", "feed", "rss", "stories", "category", "trending"]
+prompt: "Design a news aggregator that collects articles from thousands of publishers and shows users a fresh, browsable feed of headlines by category and region."
+patterns: ["pattern-scaling-reads", "concept-caching", "tech-kafka"]
+core_entities:
+  - "Publisher: feed URL, crawl interval"
+  - "Article: url, title, summary, image, publisher, published_at, category"
+  - "Feed: ranked list of article ids per category/region"
+requirements:
+  functional:
+    - "Ingest new articles from publishers continuously."
+    - "Show a feed of recent articles, by category and region."
+    - "Click through to the publisher's site."
+  non_functional:
+    - "New articles appear within minutes."
+    - "Feed loads fast for hundreds of millions of readers."
+    - "Deduplicate the same story from multiple feeds."
+    - "Highly read-heavy; reads can be a little stale."
+  out_of_scope:
+    - "Personalization models (mention), comments, paywalls."
+estimates:
+  - { label: "Publishers", value: "~50k feeds polled every few minutes ≈ a few hundred fetches/s" }
+  - { label: "Articles", value: "~1M new articles/day" }
+  - { label: "Readers", value: "~100M DAU ≈ 20k feed reads/s, mostly identical per category/region" }
+api:
+  - "GET /feed?category&region&cursor → articles"
+  - "GET /articles/{id} → redirect to publisher (counts the click)"
+data_model:
+  - "publishers: id, feed_url, etag, last_fetched, interval"
+  - "articles: id, url_hash UNIQUE, title, summary, image_key, publisher_id, category, region, published_at"
+  - "feeds (cache): feed:{category}:{region} → top article ids, rebuilt every minute"
+steps:
+  - phase: requirements
+    title: "Ingest and browse"
+    say: "Continuously ingest articles from many publishers, and serve a fast, fresh feed by category and region. Same stories from different feeds must be deduplicated. It's extremely read-heavy."
+    points: ["Ingest continuously", "Feeds by category/region", "Dedup"]
+  - phase: estimation
+    title: "Few writes, huge reads"
+    say: "A million articles a day is a dozen a second; ingest is easy. But twenty thousand feed reads a second, mostly asking for the same few category and region combinations, means precomputed, cached feeds."
+    points: ["~12 articles/s", "~20k reads/s", "Few distinct feeds"]
+  - phase: api
+    title: "A simple feed API"
+    say: "One feed endpoint with category, region and a cursor, and an article redirect that counts clicks. All the work is in ingestion and caching."
+    points: ["GET /feed", "Cursor", "Click redirect"]
+  - phase: data_model
+    title: "Articles and precomputed feeds"
+    say: "Articles with a unique hash of the canonical URL. Feeds are precomputed lists of article ids per category and region, kept in a cache and rebuilt every minute."
+    points: ["url_hash UNIQUE", "Category + region", "Precomputed feed lists"]
+  - phase: high_level
+    title: "Pollers, processing, cached feeds"
+    say: "A scheduler drives pollers that fetch publisher feeds with conditional requests and push new items to Kafka. Processors dedupe, classify, fetch thumbnails to S3 and store articles. A feed builder ranks recent articles per category and region into Redis, and the feed service serves from that cache behind a CDN."
+    points: ["Pollers → Kafka", "Dedupe + classify", "Feed builder → Redis + CDN"]
+    reveal: [readers, cdn, feed_svc, feeds, db, scheduler, pollers, raw, processors, images]
+  - phase: deep_dive
+    title: "Freshness, dedup and serving"
+    say: "Deep dives: getting articles in quickly without hammering publishers, deduplicating stories, and serving feeds at scale."
+    points: ["Adaptive polling + conditional GET", "URL canonicalization + near-dup", "Precomputed + CDN"]
+  - phase: tradeoffs
+    title: "Wrap up"
+    say: "Polling adds minutes of delay but works with every publisher; push via WebSub where offered. Precomputed feeds are up to a minute stale but cheap. And near-duplicate clustering is heuristic, so some duplicates slip through."
+    points: ["Poll vs push", "Minute-stale feeds", "Heuristic dedup"]
+deep_dives:
+  - id: freshness
+    title: "Getting new articles quickly"
+    question: "How do you pick up new articles within minutes without hammering fifty thousand publishers?"
+    asks: ["How do you crawl news feeds?", "How often do you poll publishers?"]
+    answer: "Poll each publisher's RSS or sitemap on an adaptive interval: frequently for sources that publish often, rarely for quiet ones. Use conditional requests with ETag and If-Modified-Since so unchanged feeds cost almost nothing. Where a publisher supports push, like WebSub, subscribe instead. The pollers are a worker pool fed by a scheduler, rate limited per domain."
+    points: ["Adaptive poll intervals", "Conditional GET (ETag)", "WebSub push where offered", "Per-domain rate limits"]
+    options:
+      - { level: bad, idea: "Poll every feed every minute", why: "Wastes bandwidth and gets us blocked by publishers." }
+      - { level: good, idea: "Fixed interval per publisher", why: "Polite, but slow for busy sources and wasteful for quiet ones." }
+      - { level: great, idea: "Adaptive intervals with conditional requests and push where available", why: "Fresh for busy sources, cheap for quiet ones, and polite." }
+  - id: dedup
+    title: "Deduplicating stories"
+    question: "The same story shows up in several feeds with different URLs. How do you show it once?"
+    asks: ["How do you dedupe articles?", "How do you group the same story from different sources?"]
+    answer: "First, exact duplicates: canonicalize the URL, stripping tracking parameters and following the canonical link tag, and use a unique constraint on its hash. Then near-duplicates across publishers: compute a SimHash or MinHash of the title and lead text and cluster articles whose signatures are close within a time window, showing the cluster as one story with 'more coverage'."
+    points: ["Canonical URL + unique hash", "SimHash/MinHash for near-dups", "Cluster within a time window"]
+    options:
+      - { level: bad, idea: "Dedupe on the exact URL string", why: "Tracking parameters make every copy look unique." }
+      - { level: good, idea: "Canonical URL hash", why: "Catches the same article, not the same story from different outlets." }
+      - { level: great, idea: "Canonical URL plus similarity clustering", why: "One entry per story with links to each source." }
+  - id: serving
+    title: "Serving feeds at scale"
+    question: "Twenty thousand people a second open the news. How do you serve that cheaply?"
+    asks: ["How do you cache the feed?", "How do you make the feed load fast?"]
+    answer: "Most readers ask for one of a few hundred category and region combinations, so a feed builder precomputes each list every minute into Redis, and the feed API responses are cached at the CDN for thirty to sixty seconds. The origin sees a handful of requests per feed per minute. Personalization, if added, re-ranks a cached candidate list rather than computing from scratch."
+    points: ["Precompute per category/region", "CDN caches responses briefly", "Personalize by re-ranking candidates"]
+    options:
+      - { level: bad, idea: "Query the articles table on each request", why: "Twenty thousand sorted queries a second for identical results." }
+      - { level: good, idea: "Cache query results in Redis", why: "Fast, but cold keys still hit the database at once." }
+      - { level: great, idea: "Precomputed feeds plus short CDN caching", why: "Almost all requests served at the edge, predictable load." }
+rubric:
+  requirements: ["Ingest continuously", "Feeds by category/region", "Dedup"]
+  estimation: ["~12 articles/s", "~20k reads/s", "Few distinct feeds"]
+  api: ["GET /feed", "Cursor", "Click redirect"]
+  data_model: ["url_hash UNIQUE", "Category + region", "Precomputed feed lists"]
+  high_level: ["Pollers → Kafka", "Dedupe + classify", "Feed builder → Redis + CDN"]
+  deep_dive: ["Adaptive polling + conditional GET", "URL canonicalization + near-dup", "Precomputed + CDN"]
+  tradeoffs: ["Poll vs push", "Minute-stale feeds", "Heuristic dedup"]
+pitfalls:
+  - "Polling every publisher every minute."
+  - "Deduping on raw URL strings."
+  - "Building feeds on each request."
+levels:
+  mid: "Fetch feeds, store articles, show a recent list."
+  senior: "Adaptive polling with conditional requests, canonical URL dedup, precomputed cached feeds."
+  staff: "Story clustering, ranking for freshness and authority, and personalization on top of shared candidates."
+reference:
+  blocks:
+    - ["readers", "client", 0, 0, {"label": "Readers", "rps": 20000, "readRatio": 1}]
+    - ["cdn", "cdn", 260, 0, {"label": "CDN", "tech": "Fastly, 60 s TTL on feeds", "hitRate": 0.9}]
+    - ["feed_svc","service",520,0,{"label":"Feed service","tech":"Go service","replicas":4}]
+    - ["feeds", "cache", 780, 0, {"label": "Precomputed feeds", "tech": "Redis", "hitRate": 0.98}]
+    - ["db", "database", 1040, 0, {"label": "Articles DB", "tech": "Postgres, UNIQUE(url_hash)"}]
+    - ["scheduler", "client", 0, 150, {"label": "Poll scheduler", "rps": 300, "readRatio": 0}]
+    - ["pollers", "worker", 260, 150, {"label": "Feed pollers", "tech": "Go workers, conditional GET", "note": "Rate limited per domain"}]
+    - ["raw", "queue", 520, 150, {"label": "raw-articles", "tech": "Kafka"}]
+    - ["processors", "worker", 780, 150, {"label": "Article processors", "tech": "Python workers", "note": "Canonicalize, dedupe, classify, thumbnail"}]
+    - ["images", "object_storage", 1040, 150, {"label": "Thumbnails", "tech": "S3"}]
+  arrows:
+    - ["readers", "cdn", "GET /feed"]
+    - ["cdn", "feed_svc", "misses"]
+    - ["feed_svc", "feeds", "GET feed:{category}:{region}"]
+    - ["feed_svc", "db", "misses: recent articles"]
+    - ["scheduler", "pollers", "publisher due for fetch"]
+    - ["pollers", "raw", "new feed items"]
+    - ["raw", "processors", "consumer group"]
+    - ["processors", "db", "upsert article (dedupe by url_hash)"]
+    - ["processors", "images", "store thumbnail"]
+# How to defend each block when the interviewer points at it.
+defend:
+  cdn: {"why": "Most readers want the same few hundred feeds, so a short TTL at the edge absorbs almost all traffic.", "alternatives": ["CloudFront."], "questions": [{"q": "Isn't 60 seconds stale?", "a": "For headlines that's fine; breaking news can purge that feed's key."}]}
+  feed_svc: {"why": "Serves precomputed feeds from Redis and falls back to a recent-articles query.", "alternatives": [], "questions": [{"q": "How is the feed built?", "a": "A builder job ranks recent articles by freshness and source authority every minute and writes the top few hundred ids per feed."}]}
+  feeds: {"why": "Precomputed lists per category and region, the hot read path.", "alternatives": [], "questions": [{"q": "Redis restarts?", "a": "The builder rewrites every feed within a minute; until then the service queries the database."}]}
+  db: {"why": "Articles with a unique canonical URL hash; small write volume.", "alternatives": ["Elasticsearch alongside for article search."], "questions": [{"q": "How long do you keep articles?", "a": "Months in the hot table, older ones archived; feeds only use the last day or two."}]}
+  pollers: {"why": "Fetch publisher feeds on adaptive schedules with conditional requests.", "alternatives": [], "questions": [{"q": "A publisher is slow or down?", "a": "Timeouts and backoff per domain so one bad site can't tie up the pool."}]}
+  raw: {"why": "New items from pollers, decoupled from processing.", "alternatives": ["SQS."], "questions": [{"q": "Duplicates in the stream?", "a": "Expected; processors dedupe by canonical URL hash."}]}
+  processors: {"why": "Canonicalize, dedupe, classify and fetch thumbnails before storing.", "alternatives": [], "questions": [{"q": "How do you classify the category?", "a": "Publisher's own section where present, otherwise a text classifier on title and summary."}]}
+  images: {"why": "Thumbnails copied to our storage so we don't hotlink publishers.", "alternatives": [], "questions": [{"q": "Why copy images?", "a": "Consistent sizes, fast delivery from our CDN, and no dependence on publishers' servers."}]}

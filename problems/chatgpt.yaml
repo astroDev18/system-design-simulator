@@ -1,0 +1,143 @@
+id: chatgpt
+title: "LLM chat app (ChatGPT)"
+difficulty: medium
+tags: ["streaming", "gpu", "queues"]
+names: ["chatgpt", "claude.ai", "llm chat", "ai chatbot", "gemini app"]
+keywords: ["llm", "chatbot", "prompt", "tokens", "gpu", "inference", "conversation", "streaming", "model", "ai"]
+prompt: "Design a chat app backed by a large language model: users have conversations, responses stream token by token, and GPU capacity is limited and expensive."
+patterns: ["pattern-real-time-updates", "pattern-long-running-tasks", "tech-redis"]
+core_entities:
+  - "User: plan and rate limits"
+  - "Conversation: id, user, title"
+  - "Message: role, content, tokens"
+  - "Inference request: model, prompt tokens, status"
+requirements:
+  functional:
+    - "Start and continue conversations."
+    - "Stream the model's response token by token."
+    - "See conversation history."
+    - "Stop a response mid-stream."
+  non_functional:
+    - "First token in about a second."
+    - "GPUs are the scarce resource: use them efficiently and fairly."
+    - "Rate limits by plan."
+    - "Conversations are never lost."
+  out_of_scope:
+    - "Training the model, file uploads and tools (mention), safety model internals (mention)."
+estimates:
+  - { label: "Users", value: "~100M weekly, ~1M concurrent conversations at peak" }
+  - { label: "Requests", value: "~10k new responses/s at peak, each streaming ~500 tokens over ~10 s" }
+  - { label: "GPUs", value: "Tens of thousands of GPUs; each serves a batch of requests at once" }
+api:
+  - "POST /conversations/{id}/messages {content} → SSE stream of tokens"
+  - "POST /responses/{id}/stop"
+  - "GET /conversations, GET /conversations/{id}"
+data_model:
+  - "conversations: id, user_id, title, updated_at"
+  - "messages: conversation_id, seq, role, content, token_count"
+  - "rate limits in Redis: tokens per user per window"
+steps:
+  - phase: requirements
+    title: "Chat, stream, history"
+    say: "Conversations with a model, responses streamed token by token, history, and stopping mid-response. The dominant constraint is GPU capacity: expensive, limited, and it decides latency and fairness."
+    points: ["Chat / stream / history", "Stop mid-stream", "GPUs are scarce"]
+  - phase: estimation
+    title: "Long-lived streams on GPUs"
+    say: "Ten thousand responses a second each streaming for ten seconds means around a hundred thousand open streams. Each GPU serves a batch of requests at once, so the design is about routing and batching onto a fixed GPU fleet."
+    points: ["~10k responses/s", "~100k open streams", "Batching on GPUs"]
+  - phase: api
+    title: "Post a message, receive a stream"
+    say: "Sending a message returns a server-sent event stream of tokens. A separate stop call cancels generation. History is plain REST."
+    points: ["SSE token stream", "Stop endpoint", "REST history"]
+  - phase: data_model
+    title: "Conversations and messages"
+    say: "Conversations and ordered messages, with token counts for limits and context. The assistant message is saved as it's produced, and finalized when done."
+    points: ["Ordered messages", "Token counts", "Save as it streams"]
+  - phase: high_level
+    title: "Chat service, queue, inference fleet"
+    say: "The chat service checks rate limits, builds the prompt from history, and puts a request on a queue per model. Inference servers pull requests into continuously batched GPU workloads and stream tokens back through a pub/sub channel to the chat service, which forwards them to the client over SSE and saves the message."
+    points: ["Rate limit + prompt build", "Queue per model", "Batched GPU inference → stream back"]
+    reveal: [users, lb, chat_svc, limits, db, requests, gpus, tokens]
+  - phase: deep_dive
+    title: "Streaming, GPU efficiency, fairness"
+    say: "Deep dives: streaming tokens to the client, using GPUs efficiently, and fairness under overload."
+    points: ["SSE + pub/sub", "Continuous batching + KV cache", "Priority queues + limits"]
+  - phase: tradeoffs
+    title: "Wrap up"
+    say: "Queuing adds a little latency but keeps GPUs saturated and fair. Large batches raise throughput but slow each request a bit. And shedding load at peak is better than slowing everyone."
+    points: ["Queue for utilization", "Batch size vs latency", "Shed load at peak"]
+deep_dives:
+  - id: streaming
+    title: "Streaming tokens to the user"
+    question: "How do tokens get from the GPU to the user's browser as they're generated?"
+    asks: ["How does response streaming work?", "SSE or WebSockets for an LLM chat?"]
+    answer: "The client's POST opens a server-sent event stream to a chat server. The request carries a response id; the inference worker publishes each batch of tokens to a pub/sub channel for that id, and the chat server subscribed to it forwards tokens over SSE. The chat server also appends tokens to the message in storage periodically, so a refresh mid-stream can resume from what's saved. Stop sets a cancel flag the worker checks between steps."
+    points: ["SSE from chat server", "Pub/sub channel per response", "Save as it streams", "Cancel flag checked per step"]
+    options:
+      - { level: bad, idea: "Wait for the full response, then return it", why: "Ten seconds of nothing, then a wall of text." }
+      - { level: good, idea: "Client polls for new tokens", why: "Works but wasteful and choppy." }
+      - { level: great, idea: "SSE fed by a per-response pub/sub channel", why: "Smooth streaming and the GPU worker doesn't hold client connections." }
+  - id: gpu-efficiency
+    title: "Using GPUs efficiently"
+    question: "GPUs are expensive. How do you serve as many users as possible on them?"
+    asks: ["How do you scale LLM inference?", "What's continuous batching?", "How do you reduce inference cost?"]
+    answer: "Batch requests: a GPU generates tokens for many sequences at once nearly as fast as one. Continuous batching adds new requests into the running batch as others finish, instead of waiting for a whole batch to complete. A KV cache keeps attention state so each new token doesn't recompute the prompt, and prefix caching reuses it for shared system prompts. Route requests to servers that already have the conversation's prefix cached."
+    points: ["Batch many sequences per GPU", "Continuous batching", "KV cache + prefix caching", "Cache-aware routing"]
+    options:
+      - { level: bad, idea: "One request per GPU at a time", why: "Most of the GPU sits idle." }
+      - { level: good, idea: "Static batches", why: "Better throughput, but short requests wait for long ones." }
+      - { level: great, idea: "Continuous batching with KV and prefix caching", why: "High utilization without making short requests wait." }
+  - id: fairness
+    title: "Fairness under overload"
+    question: "Demand spikes beyond your GPU capacity. What do users experience?"
+    asks: ["How do you handle more requests than GPUs?", "How do you rate limit an AI chat app?"]
+    answer: "Rate limits by plan in Redis, counted in tokens, stop any one user taking too much. Requests wait in queues per model with priority by plan, with a maximum wait; if the wait would exceed it, we fail fast with a clear 'at capacity' message rather than letting every request get slow. Under sustained load, route free users to a smaller model. Autoscaling helps only slowly because GPUs are scarce."
+    points: ["Token-based rate limits", "Priority queues by plan", "Max wait, then fail fast", "Degrade to smaller model"]
+    options:
+      - { level: bad, idea: "Accept everything and let latency grow", why: "Every user waits minutes and requests time out." }
+      - { level: good, idea: "Per-user rate limits", why: "Stops abuse, but a general spike still overwhelms the fleet." }
+      - { level: great, idea: "Token limits, priority queues with a max wait, and graceful degradation", why: "Paid users stay fast and others get a clear, quick answer." }
+rubric:
+  requirements: ["Chat / stream / history", "Stop mid-stream", "GPUs are scarce"]
+  estimation: ["~10k responses/s", "~100k open streams", "Batching on GPUs"]
+  api: ["SSE token stream", "Stop endpoint", "REST history"]
+  data_model: ["Ordered messages", "Token counts", "Save as it streams"]
+  high_level: ["Rate limit + prompt build", "Queue per model", "Batched GPU inference → stream back"]
+  deep_dive: ["SSE + pub/sub", "Continuous batching + KV cache", "Priority queues + limits"]
+  tradeoffs: ["Queue for utilization", "Batch size vs latency", "Shed load at peak"]
+pitfalls:
+  - "Returning the whole response at the end instead of streaming."
+  - "One request per GPU."
+  - "No queue or limits, so overload slows everyone."
+levels:
+  mid: "Chat with history and some way to stream responses."
+  senior: "SSE streaming via pub/sub, queue in front of inference, batching, rate limits."
+  staff: "Continuous batching and KV/prefix caching, cache-aware routing, priority and load shedding."
+reference:
+  blocks:
+    - ["users", "client", 0, 0, {"label": "Users", "rps": 15000, "readRatio": 0.3}]
+    - ["lb", "load_balancer", 260, 0, {"label": "Edge LB", "tech": "Cloudflare + Envoy"}]
+    - ["chat_svc","service",520,0,{"label":"Chat servers","tech":"Python/Go, SSE streams","note":"Limits, prompt build, stream relay","replicas":43}]
+    - ["limits", "cache", 780, 0, {"label": "Rate limits + sessions", "tech": "Redis", "hitRate": 1}]
+    - ["db","database",780,150,{"label":"Conversations DB","tech":"Postgres, sharded by user_id","replicas":10}]
+    - ["requests", "queue", 780, 300, {"label": "Inference queue", "tech": "Priority queues per model (Redis / Kafka)"}]
+    - ["gpus","worker",1040,0,{"label":"Inference servers","tech":"vLLM on GPUs, continuous batching","note":"KV + prefix cache","replicas":33}]
+    - ["tokens", "queue", 1300, 0, {"label": "Token channels", "tech": "Redis Pub/Sub per response"}]
+  arrows:
+    - ["users", "lb", "HTTPS + SSE"]
+    - ["lb", "chat_svc", "POST message → SSE stream"]
+    - ["chat_svc", "limits", "check token budget"]
+    - ["chat_svc", "db", "history, save messages"]
+    - ["chat_svc", "requests", "writes", "enqueue inference request"]
+    - ["requests", "gpus", "pull into batch"]
+    - ["gpus", "tokens", "PUBLISH tokens"]
+    - ["tokens", "chat_svc", "push", "SUBSCRIBE response:{id}"]
+# How to defend each block when the interviewer points at it.
+defend:
+  lb: {"why": "Terminates TLS, protects against abuse, and spreads streams over chat servers.", "alternatives": [], "questions": [{"q": "Long-lived SSE through the LB?", "a": "Yes, with long idle timeouts; streams last tens of seconds."}]}
+  chat_svc: {"why": "Checks limits, builds the prompt from history, enqueues inference, and relays tokens to the client over SSE.", "alternatives": [], "questions": [{"q": "The user refreshes mid-response?", "a": "The partial message is saved; the page shows it and resubscribes to the channel if generation is still running."}]}
+  limits: {"why": "Token-based rate limits per user and plan, checked on every message.", "alternatives": [], "questions": [{"q": "Why count tokens, not requests?", "a": "A long prompt with a long answer costs far more GPU than a short one."}]}
+  db: {"why": "Conversations and messages, sharded by user since everything is per user.", "alternatives": ["DynamoDB."], "questions": [{"q": "Long conversations exceed the context?", "a": "Summarize or truncate older messages when building the prompt; the full history stays stored."}]}
+  requests: {"why": "Holds inference requests per model with priority by plan, so GPUs pull work at their own pace.", "alternatives": [], "questions": [{"q": "A request waits too long?", "a": "Past the max wait, it's rejected with an 'at capacity' message instead of hanging."}]}
+  gpus: {"why": "Serve batched generation with continuous batching and KV caches.", "alternatives": ["TensorRT-LLM, SGLang."], "questions": [{"q": "An inference server crashes mid-response?", "a": "The chat server sees the stream stop, marks the message incomplete, and lets the user retry."}]}
+  tokens: {"why": "Per-response channels carry tokens from GPU workers back to whichever chat server holds the stream.", "alternatives": ["Direct gRPC streams from worker to chat server."], "questions": [{"q": "Why not stream directly from the GPU server?", "a": "Decoupling lets GPU workers be scheduled freely without knowing where clients are connected."}]}

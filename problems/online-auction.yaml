@@ -1,0 +1,146 @@
+id: online-auction
+title: "Online auction (eBay)"
+difficulty: hard
+tags: ["contention", "real-time"]
+names: ["ebay", "online auction", "auction site", "bidding system"]
+keywords: ["auction", "auctions", "bid", "bids", "bidding", "highest bid", "items", "seller", "ends", "outbid"]
+prompt: "Design an auction site where sellers list items with an end time, buyers place bids, everyone watching sees the current highest bid live, and the highest bidder wins when it closes."
+patterns: ["pattern-contention", "pattern-real-time-updates", "tech-kafka"]
+core_entities:
+  - "Auction / item: seller, starting price, ends_at, status"
+  - "Bid: auction, bidder, amount, time"
+  - "Max bid (current winner and amount)"
+requirements:
+  functional:
+    - "List an item for auction with an end time."
+    - "Place a bid; it must beat the current highest."
+    - "See the current highest bid live."
+    - "Close the auction at end time and pick the winner."
+  non_functional:
+    - "Bids are never lost and the winner is always correct."
+    - "Strong consistency on the highest bid."
+    - "Live updates within a second."
+    - "Hot auctions get thousands of bids in the final seconds."
+  out_of_scope:
+    - "Payments and shipping after the win, search (mention a search index)."
+estimates:
+  - { label: "Auctions", value: "~10M active auctions" }
+  - { label: "Bids", value: "~100M bids/day ≈ 1.2k/s average, but one hot auction can see ~1k bids/s at the end" }
+  - { label: "Watchers", value: "Popular auctions have tens of thousands of live viewers" }
+api:
+  - "POST /auctions {item, start_price, ends_at}"
+  - "POST /auctions/{id}/bids {amount} + Idempotency-Key → accepted | 409 too low"
+  - "GET /auctions/{id} → item, highest bid"
+  - "SSE /auctions/{id}/stream → bid updates"
+data_model:
+  - "auctions: id, seller_id, start_price, ends_at, status, max_bid, max_bidder_id, version"
+  - "bids: id, auction_id, bidder_id, amount, created_at, status (accepted|rejected) — append-only"
+  - "Kafka bids topic keyed by auction_id for ordering"
+steps:
+  - phase: requirements
+    title: "List, bid, watch, close"
+    say: "List an auction, place bids that must beat the current highest, watch the highest bid live, and close at the end time with the correct winner. The defining constraints are correctness under concurrent bids and spikes at the end."
+    points: ["List / bid / watch / close", "Correct winner", "End-of-auction spikes"]
+  - phase: estimation
+    title: "Average is low, peaks are hot"
+    say: "A hundred million bids a day is only a thousand a second on average, but contention is per auction: one hot item can take a thousand bids a second in its final seconds, all fighting over one row."
+    points: ["~1.2k bids/s average", "~1k bids/s on one auction", "Contention per auction"]
+  - phase: api
+    title: "Bid with idempotency"
+    say: "Placing a bid returns accepted or a conflict if it's too low, with an idempotency key so retries don't double-bid. Viewers subscribe to a server-sent event stream for that auction."
+    points: ["409 if too low", "Idempotency-Key", "SSE stream per auction"]
+  - phase: data_model
+    title: "Max bid on the auction row"
+    say: "The auction row holds the current max bid and bidder with a version. Every bid attempt is appended to a bids table, accepted or rejected, which is the audit trail."
+    points: ["max_bid + version on auction", "Append-only bids", "Audit trail"]
+  - phase: high_level
+    title: "Bid service, durable log, live fan-out"
+    say: "Bids go to a bid service that does a conditional update of the max bid in Postgres and appends the bid. Accepted bids publish to Kafka keyed by auction, and an SSE gateway tier fans updates out to watchers through a pub/sub channel per auction. A scheduler closes auctions at their end time."
+    points: ["Conditional update of max bid", "Kafka → pub/sub → SSE", "Scheduler closes auctions"]
+    reveal: [users, lb, sse, bid_svc, cache, db, bids_log, publisher, pubsub]
+  - phase: deep_dive
+    title: "Concurrent bids, live updates, closing"
+    say: "Deep dives: making concurrent bids correct, pushing live updates to many watchers, and closing on time."
+    points: ["Optimistic concurrency", "SSE + pub/sub", "Delayed job at ends_at"]
+  - phase: tradeoffs
+    title: "Wrap up"
+    say: "Serializing bids per auction limits one auction's throughput, but correctness matters more. SSE is simpler than WebSockets since updates only flow down. And end-time closing via scheduled jobs needs a safety sweep for missed jobs."
+    points: ["Per-auction serialization", "SSE for one-way", "Sweep for missed closes"]
+deep_dives:
+  - id: concurrent-bids
+    title: "Concurrent bids"
+    question: "Two people bid on the same item at the same moment. How do you make sure the right one wins?"
+    asks: ["How do you handle concurrent bids?", "How do you prevent a lower bid from overwriting a higher one?", "Optimistic or pessimistic locking for bids?"]
+    answer: "The accept is one conditional update: set max_bid and max_bidder where auction id matches, status is open, ends_at is in the future, and max_bid is less than the new amount. If it updates a row, the bid is accepted; if not, it's rejected as too low. Either way the attempt is appended to the bids table. For an extremely hot auction, bids can be serialized through a Kafka partition per auction so one consumer applies them in order."
+    points: ["Conditional update: max_bid < amount", "Check open and not ended", "Append every attempt", "Partition per auction for hot items"]
+    options:
+      - { level: bad, idea: "Read the max bid, compare in code, then write", why: "Two bids read the same max and the lower one can overwrite the higher." }
+      - { level: good, idea: "SELECT FOR UPDATE on the auction row", why: "Correct, but locks pile up on hot auctions." }
+      - { level: great, idea: "Single conditional update (optimistic), with per-auction serialization for hot ones", why: "Atomic, no held locks, and ordered under extreme contention." }
+  - id: live-bids
+    title: "Live bid updates to watchers"
+    question: "Fifty thousand people are watching one auction. How do they all see new bids within a second?"
+    asks: ["How do you push bid updates in real time?", "WebSockets or polling for live bids?"]
+    answer: "Watchers hold a server-sent events connection to a gateway tier. Each gateway subscribes to a pub/sub channel for each auction its clients watch. When a bid is accepted, it's published once to that auction's channel, and every gateway with watchers forwards it to its connections. So one publish reaches all fifty thousand without the bid service knowing who's watching."
+    points: ["SSE gateways", "Pub/sub channel per auction", "Publish once, gateways fan out"]
+    options:
+      - { level: bad, idea: "Everyone polls every second", why: "Fifty thousand requests a second for one auction, mostly with no change." }
+      - { level: good, idea: "WebSockets from the bid service directly", why: "Couples the correctness path to connection handling." }
+      - { level: great, idea: "SSE gateways subscribed to per-auction channels", why: "One publish per bid and the gateways scale by connection count." }
+  - id: closing
+    title: "Closing auctions on time"
+    question: "How does an auction close exactly at its end time, and what about bids in the last millisecond?"
+    asks: ["How do you end an auction?", "What about last-second bids?"]
+    answer: "The bid accept condition includes ends_at greater than now, using the database clock, so a late bid simply fails, with no race. Separately, a scheduler fires a close job at each ends_at, from a delayed queue or a time-bucketed table, marking the auction closed and notifying the winner. A sweeper finds anything past its end time still open, in case a job was missed."
+    points: ["ends_at in the bid condition", "Delayed job at ends_at", "Sweeper for missed jobs"]
+    options:
+      - { level: bad, idea: "A cron job every minute closes ended auctions", why: "Bids keep landing for up to a minute after the end." }
+      - { level: good, idea: "Delayed job at end time", why: "On time, but a lost job leaves an auction open forever." }
+      - { level: great, idea: "End time enforced in the bid condition, delayed close job, plus a sweeper", why: "Late bids can't win, closes are prompt, and nothing is stuck." }
+rubric:
+  requirements: ["List / bid / watch / close", "Correct winner", "End-of-auction spikes"]
+  estimation: ["~1.2k bids/s average", "~1k bids/s on one auction", "Contention per auction"]
+  api: ["409 if too low", "Idempotency-Key", "SSE stream per auction"]
+  data_model: ["max_bid + version on auction", "Append-only bids", "Audit trail"]
+  high_level: ["Conditional update of max bid", "Kafka → pub/sub → SSE", "Scheduler closes auctions"]
+  deep_dive: ["Optimistic concurrency", "SSE + pub/sub", "Delayed job at ends_at"]
+  tradeoffs: ["Per-auction serialization", "SSE for one-way", "Sweep for missed closes"]
+pitfalls:
+  - "Read-compare-write on the highest bid."
+  - "Polling for live bids."
+  - "Closing auctions only by periodic cron."
+levels:
+  mid: "Bids stored, highest bid tracked, some locking."
+  senior: "Conditional update for bids, live updates through pub/sub and SSE, end time enforced in the write."
+  staff: "Proxy bidding, sniping protection, and hot-auction serialization through a partitioned log."
+reference:
+  blocks:
+    - ["users", "client", 0, 0, {"label": "Buyers + sellers", "rps": 10000, "readRatio": 0.85}]
+    - ["lb", "load_balancer", 260, 0, {"label": "API LB (L7)", "tech": "Envoy"}]
+    - ["sse","service",1560,0,{"label":"Live update gateways","tech":"Go SSE servers","note":"Hold watcher connections","replicas":17}]
+    - ["bid_svc","service",520,0,{"label":"Auction + bid service","tech":"Go service","note":"Conditional max-bid update","replicas":3}]
+    - ["cache", "cache", 1560, 150, {"label": "Auction cache", "tech": "Redis", "hitRate": 0.85}]
+    - ["db","database",780,0,{"label":"Auctions + bids","tech":"Postgres, sharded by auction_id","replicas":2}]
+    - ["bids_log", "queue", 780, 150, {"label": "accepted-bids", "tech": "Kafka, key = auction_id"}]
+    - ["publisher","worker",1040,0,{"label":"Bid publisher","tech":"Go consumer","note":"Publishes to the auction's channel","replicas":6}]
+    - ["pubsub", "queue", 1300, 0, {"label": "Per-auction channels", "tech": "Redis Pub/Sub"}]
+  arrows:
+    - ["users", "lb", "HTTPS bids + SSE"]
+    - ["lb", "sse", "reads", "SSE /auctions/{id}/stream"]
+    - ["lb", "bid_svc", "writes", "POST /bids, /auctions"]
+    - ["sse", "cache", "reads", "current state on connect"]
+    - ["bid_svc", "db", "txn: conditional update + append bid"]
+    - ["bid_svc", "bids_log", "writes", "publish accepted bid"]
+    - ["bids_log", "publisher", "consumer group"]
+    - ["publisher", "pubsub", "PUBLISH auction:{id}"]
+    - ["pubsub", "sse", "SUBSCRIBE watched auctions"]
+# How to defend each block when the interviewer points at it.
+defend:
+  lb: {"why": "Routes watchers to SSE gateways and bids to the bid service, so a crowd of viewers can't slow down bidding.", "alternatives": ["AWS ALB."], "questions": [{"q": "Why separate watchers from bidders?", "a": "Watching is huge and long-lived; bidding is rare and must be exact. Separate tiers scale and fail independently."}]}
+  sse: {"why": "Holds long-lived watcher connections and forwards bid updates from the auction channels.", "alternatives": ["WebSockets if the client also needed to send on the same connection."], "questions": [{"q": "Why SSE and not WebSockets?", "a": "Updates only flow server to client and bids go over normal HTTP, so SSE is simpler and reconnects automatically."}]}
+  bid_svc: {"why": "Applies each bid with a single conditional update and appends the attempt.", "alternatives": [], "questions": [{"q": "Same bid retried after a timeout?", "a": "The idempotency key is stored with the bid; a retry returns the original result."}]}
+  cache: {"why": "Auction pages and the current max bid are read far more than they change.", "alternatives": [], "questions": [{"q": "Stale highest bid in the cache?", "a": "The bid publisher updates it on each accepted bid; the database condition is the real check."}]}
+  db: {"why": "The max bid needs an atomic conditional update; Postgres does that and keeps the bid audit trail.", "alternatives": ["DynamoDB conditional writes."], "questions": [{"q": "One hot auction overwhelms its shard?", "a": "Serialize that auction's bids through its Kafka partition with one consumer applying them in order."}]}
+  bids_log: {"why": "Durable, ordered stream of accepted bids per auction for notifications, live updates and analytics.", "alternatives": ["SNS fan-out."], "questions": [{"q": "Why not publish straight to Redis?", "a": "Kafka keeps a durable ordered record and lets several consumers read it, like outbid notifications."}]}
+  publisher: {"why": "Turns accepted bids into channel publishes and updates the cached max bid.", "alternatives": [], "questions": [{"q": "It falls behind?", "a": "Watchers see bids late but correctness is unaffected; add consumers."}]}
+  pubsub: {"why": "Gateways subscribe only to the auctions their clients watch, so each bid is one publish.", "alternatives": ["NATS."], "questions": [{"q": "Redis Pub/Sub drops a message?", "a": "It's best effort; each update carries the version, and gateways refetch state if they see a gap."}]}

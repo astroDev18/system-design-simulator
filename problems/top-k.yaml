@@ -1,0 +1,139 @@
+id: top-k
+title: "Top K most viewed (YouTube trending)"
+difficulty: hard
+tags: ["stream processing", "aggregation"]
+names: ["top k", "youtube top k", "trending videos", "heavy hitters", "most viewed"]
+keywords: ["top k", "trending", "most viewed", "views", "count", "leaderboard", "window", "last hour", "heavy hitters"]
+prompt: "Design a service that returns the top K most viewed videos over the last hour, day, and all time, with views arriving at a very high rate."
+patterns: ["tech-flink", "tech-kafka", "pattern-scaling-writes"]
+core_entities:
+  - "View event: video id, timestamp"
+  - "Count: video id, window, count"
+  - "Top-K list: per window, refreshed periodically"
+requirements:
+  functional:
+    - "Return the top K videos for the last hour, day, month and all time."
+    - "K up to ~1,000."
+  non_functional:
+    - "Ingest ~1M views/s."
+    - "Results at most a minute or two stale."
+    - "Queries return in milliseconds."
+    - "Counts approximately right is acceptable for trending; exact for all time is nice."
+  out_of_scope:
+    - "Personalized trending, fraud filtering details (mention)."
+estimates:
+  - { label: "Views", value: "~70B views/day ≈ 1M/s" }
+  - { label: "Videos", value: "~1B videos, long tail" }
+  - { label: "Queries", value: "Low and cacheable: a handful of lists recomputed each minute" }
+api:
+  - "GET /top?window=hour|day|month|all&k=100 → [{video_id, views}]"
+data_model:
+  - "view events in Kafka, partitioned by video_id"
+  - "per-minute counts per video (rolling windows built from minute buckets)"
+  - "top-K results: precomputed list per window in Redis, refreshed each minute"
+steps:
+  - phase: requirements
+    title: "Top K over windows"
+    say: "Return the top K videos over the last hour, day, month and all time. Views arrive at a million a second, results can be a minute stale, and approximate counts are fine for trending."
+    points: ["Hour / day / month / all", "1M views/s", "Minute staleness OK"]
+  - phase: estimation
+    title: "Writes are everything"
+    say: "A million view events a second over a billion videos. Queries are tiny and cacheable. So all the difficulty is aggregating counts at that rate without a hot counter."
+    points: ["~1M events/s", "~1B videos", "Cacheable queries"]
+  - phase: api
+    title: "One read endpoint"
+    say: "A single GET with the window and K, served from a precomputed list. The interesting interface is the event stream, not the API."
+    points: ["GET /top", "Precomputed", "Event stream in"]
+  - phase: data_model
+    title: "Minute buckets"
+    say: "Count views per video per minute; an hour is the sum of the last sixty buckets, a day the last 1,440. Top-K lists per window are precomputed into Redis each minute."
+    points: ["Per-minute counts", "Windows from buckets", "Top-K lists in Redis"]
+  - phase: high_level
+    title: "Kafka, streaming aggregation, precomputed lists"
+    say: "View events go to Kafka partitioned by video. A Flink job keeps per-video counts in sliding windows and each partition computes its local top K; a merger combines partition top-Ks into the global top K per window and writes it to Redis. The API reads Redis. A batch job recomputes exact all-time counts nightly."
+    points: ["Kafka by video_id", "Flink windows + local top K", "Merge to global, write Redis"]
+    reveal: [players, ingest, collectors, events, flink, results, readers, api, warehouse]
+  - phase: deep_dive
+    title: "Counting at scale, sliding windows, merging"
+    say: "Deep dives: counting a million events a second, sliding windows, and why partitioning by video makes merging exact."
+    points: ["Pre-aggregate, partition", "Minute buckets", "Merge local top Ks"]
+  - phase: tradeoffs
+    title: "Wrap up"
+    say: "Streaming counts are approximate during failures, corrected by the nightly batch. Minute buckets make windows cheap but a minute coarse. And precomputing lists means queries are instant but results lag by up to a minute."
+    points: ["Stream + batch correction", "Minute granularity", "Instant but lagging"]
+deep_dives:
+  - id: counting
+    title: "Counting a million views a second"
+    question: "How do you count views at a million events a second without a hot counter?"
+    asks: ["How do you aggregate view counts at scale?", "Why not increment a counter in the database?"]
+    answer: "Never increment one row per view. Partition the event stream by video id so each consumer owns a disjoint set of videos and counts them in memory, flushing aggregates per minute. Pre-aggregating on the producers, for example batching counts per video every few seconds, cuts the event volume further. A viral video is still one partition, but in-memory increments handle hundreds of thousands a second."
+    points: ["Partition by video_id", "Count in memory, flush per minute", "Pre-aggregate at producers"]
+    options:
+      - { level: bad, idea: "UPDATE views = views + 1 per event", why: "A million row updates a second and hot rows for viral videos." }
+      - { level: good, idea: "Redis INCR per video", why: "Fast, but still a million network calls a second and no windows." }
+      - { level: great, idea: "Partitioned stream with in-memory windowed counts", why: "Linear scaling and windows come for free." }
+  - id: windows
+    title: "Sliding windows"
+    question: "How do you compute the top videos for the last hour, sliding forward every minute?"
+    asks: ["How do sliding windows work?", "How do you get counts for the last 24 hours?"]
+    answer: "Keep counts in one-minute buckets. The last-hour count for a video is the sum of its last sixty buckets; when the minute ticks, add the new bucket and subtract the one falling out. Day and month windows use coarser buckets, hourly or daily, so we never sum thousands of tiny buckets. Flink's sliding windows implement this directly."
+    points: ["Minute buckets", "Add newest, subtract oldest", "Coarser buckets for longer windows"]
+    options:
+      - { level: bad, idea: "Store every event and count over the range on query", why: "Scans billions of events per query." }
+      - { level: good, idea: "Tumbling hourly windows", why: "Cheap, but 'last hour' jumps on the hour rather than sliding." }
+      - { level: great, idea: "Minute buckets with incremental add and subtract", why: "Smooth sliding windows at constant cost per tick." }
+  - id: merge
+    title: "Merging top K across partitions"
+    question: "Each worker knows the top K for its own videos. How do you get the global top K, and is it exact?"
+    asks: ["How do you combine partial top K results?", "Do you use count-min sketch?"]
+    answer: "Because events are partitioned by video id, each video's full count lives on exactly one partition. So the global top K is guaranteed to be within the union of the partitions' local top Ks; merging them with a heap gives the exact top K for those counts. If we partitioned randomly instead, we'd need count-min sketches and approximate heavy-hitter algorithms, with error bounds."
+    points: ["Partition by video → full counts local", "Union of local top Ks contains the global", "Heap merge", "Sketches only if partitioned randomly"]
+    options:
+      - { level: bad, idea: "Each worker sends all its counts to one merger", why: "Billions of counts to a single node every minute." }
+      - { level: good, idea: "Count-min sketch plus heap everywhere", why: "Memory-cheap but approximate, with overcounting." }
+      - { level: great, idea: "Partition by key, local top K, then merge", why: "Exact for the streamed counts and tiny merge cost." }
+rubric:
+  requirements: ["Hour / day / month / all", "1M views/s", "Minute staleness OK"]
+  estimation: ["~1M events/s", "~1B videos", "Cacheable queries"]
+  api: ["GET /top", "Precomputed", "Event stream in"]
+  data_model: ["Per-minute counts", "Windows from buckets", "Top-K lists in Redis"]
+  high_level: ["Kafka by video_id", "Flink windows + local top K", "Merge to global, write Redis"]
+  deep_dive: ["Pre-aggregate, partition", "Minute buckets", "Merge local top Ks"]
+  tradeoffs: ["Stream + batch correction", "Minute granularity", "Instant but lagging"]
+pitfalls:
+  - "Incrementing a database counter per view."
+  - "Computing windows by scanning raw events."
+  - "Merging partial results incorrectly when keys are split across partitions."
+levels:
+  mid: "Some counter per video and a sort for the top K."
+  senior: "Partitioned stream aggregation, minute-bucket sliding windows, merging local top Ks."
+  staff: "Lambda/Kappa correction with batch, sketch-based approximations and their error bounds, fraud filtering."
+reference:
+  blocks:
+    - ["players", "client", 0, 0, {"label": "Video players", "rps": 100000, "readRatio": 0}]
+    - ["ingest", "load_balancer", 260, 0, {"label": "Event ingest LB", "tech": "AWS NLB → collectors", "capacity": 200000}]
+    - ["collectors","service",520,0,{"label":"Event collectors","tech":"Go, batch per video","note":"Pre-aggregate before producing","capacity":20000,"replicas":9}]
+    - ["events", "queue", 780, 0, {"label": "view-events", "tech": "Kafka, key = video_id"}]
+    - ["flink","worker",1040,0,{"label":"Windowed counters","tech":"Apache Flink","note":"Minute buckets, local top K per partition","capacity":20000,"replicas":9}]
+    - ["results", "cache", 1300, 0, {"label": "Top-K lists", "tech": "Redis", "hitRate": 1}]
+    - ["readers", "client", 0, 150, {"label": "Trending page", "rps": 2000, "readRatio": 1}]
+    - ["api","service",260,150,{"label":"Top-K API","tech":"Go service","replicas":4}]
+    - ["warehouse","object_storage",1300,150,{"label":"Raw events archive","tech":"S3 + Spark nightly batch","note":"Exact all-time counts","replicas":17}]
+  arrows:
+    - ["players", "ingest", "HTTPS view beacons"]
+    - ["ingest", "collectors", "beacons"]
+    - ["collectors", "events", "produce aggregated counts"]
+    - ["events", "flink", "consume partitions"]
+    - ["flink", "results", "write global top K per window"]
+    - ["flink", "warehouse", "archive minute counts"]
+    - ["readers", "api", "GET /top"]
+    - ["api", "results", "GET top:{window}"]
+# How to defend each block when the interviewer points at it.
+defend:
+  ingest: {"why": "Takes a flood of small view beacons and spreads them over collectors.", "alternatives": ["Cloud-native ingest like Kinesis directly."], "questions": [{"q": "Why an L4 balancer?", "a": "Tiny, high-volume requests; L4 is cheaper and adds less latency."}]}
+  collectors: {"why": "Validate beacons and pre-aggregate counts per video for a few seconds before producing, cutting event volume.", "alternatives": [], "questions": [{"q": "Duplicate beacons from retries?", "a": "Beacons carry an id; collectors dedupe within their window, and the nightly batch dedupes exactly."}]}
+  events: {"why": "Durable, partitioned by video so each video's count is owned by one consumer.", "alternatives": ["Kinesis."], "questions": [{"q": "A viral video makes one partition hot?", "a": "Pre-aggregation at collectors means its partition sees one record per collector per few seconds, not every view."}]}
+  flink: {"why": "Stateful sliding-window counts with checkpoints, computing local top Ks and the merged result.", "alternatives": ["Kafka Streams; Spark Structured Streaming."], "questions": [{"q": "A Flink worker crashes?", "a": "It restores from the last checkpoint and replays Kafka from that offset, so counts stay correct."}]}
+  results: {"why": "A few precomputed lists read by everyone.", "alternatives": [], "questions": [{"q": "Why not compute on query?", "a": "The answer changes once a minute; computing it per request would waste work."}]}
+  api: {"why": "Serves the precomputed top-K lists.", "alternatives": [], "questions": [{"q": "K bigger than you stored?", "a": "We store the top thousand per window, the maximum K supported."}]}
+  warehouse: {"why": "Raw counts archived for exact batch recomputation and the all-time list.", "alternatives": ["BigQuery."], "questions": [{"q": "Why batch as well?", "a": "Streaming can be slightly off after failures; the nightly batch is the exact correction."}]}

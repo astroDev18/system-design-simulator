@@ -1,0 +1,140 @@
+id: ad-click-aggregator
+title: "Ad click aggregator"
+difficulty: hard
+tags: ["stream processing", "analytics"]
+names: ["ad click aggregator", "google adsense", "ad clicks", "click tracking"]
+keywords: ["ads", "ad", "clicks", "click", "advertisers", "impressions", "aggregate", "analytics", "campaign", "metrics"]
+prompt: "Design a system that records clicks on ads, redirects users to the advertiser's site, and lets advertisers query click counts per ad over time with low latency."
+patterns: ["tech-flink", "tech-kafka", "pattern-scaling-writes"]
+core_entities:
+  - "Ad: id, advertiser, target URL"
+  - "Click event: click id, ad id, user/device, timestamp"
+  - "Aggregate: ad id, minute bucket, count"
+requirements:
+  functional:
+    - "Record a click and redirect the user to the advertiser."
+    - "Advertisers query clicks per ad over time windows at minute granularity."
+  non_functional:
+    - "Handle ~10k clicks/s average, 100k peak."
+    - "Queries return in under a second."
+    - "Counts must be accurate: advertisers pay per click."
+    - "No double counting; fraud filtered."
+  out_of_scope:
+    - "Ad serving and auctions, billing (consumes our counts)."
+estimates:
+  - { label: "Clicks", value: "~1B clicks/day ≈ 10k/s, peaks 100k/s" }
+  - { label: "Aggregates", value: "~10M ads × 1,440 minutes/day: rolled up to hours and days over time" }
+  - { label: "Raw events", value: "~1B × 200 B ≈ 200 GB/day kept for reconciliation" }
+api:
+  - "GET /click?ad_id&impression_id → 302 to advertiser URL"
+  - "GET /ads/{id}/clicks?from&to&granularity=minute|hour|day"
+data_model:
+  - "click events in Kafka (click_id, ad_id, ts, user/device info)"
+  - "aggregates in an OLAP store: (ad_id, minute) → count, rolled up to hour/day"
+  - "raw events in S3 for batch reconciliation"
+steps:
+  - phase: requirements
+    title: "Track clicks, query counts"
+    say: "Record each click and redirect quickly, then let advertisers query clicks per ad over time. Counts drive billing, so accuracy and no double counting matter as much as speed."
+    points: ["Record + redirect", "Query by time", "Accurate counts"]
+  - phase: estimation
+    title: "Write-heavy stream"
+    say: "A billion clicks a day is ten thousand a second, with peaks ten times that. Queries are relatively few but must be fast over arbitrary time ranges, so we pre-aggregate."
+    points: ["~10k clicks/s, 100k peak", "Pre-aggregate by minute", "Raw for reconciliation"]
+  - phase: api
+    title: "Redirect and query"
+    say: "Clicks hit a redirect endpoint that logs the event and returns a 302. Advertisers query an aggregates endpoint by ad, range and granularity."
+    points: ["302 redirect", "Query by range", "Granularity"]
+  - phase: data_model
+    title: "Events, minute aggregates, raw archive"
+    say: "Click events go to Kafka. A stream job writes minute-level counts per ad to an OLAP store, with rollups to hours and days. Raw events land in S3 for batch reconciliation."
+    points: ["Kafka events", "Minute counts in OLAP", "Raw in S3"]
+  - phase: high_level
+    title: "Click service, stream aggregation, OLAP"
+    say: "The click service logs the event to Kafka and redirects immediately. Flink dedupes by click id and aggregates counts per ad per minute, writing to an OLAP database that serves queries. Raw events also go to S3, and a nightly batch job recomputes exact counts to reconcile."
+    points: ["Click → Kafka → redirect", "Flink dedupe + aggregate", "OLAP queries + batch reconcile"]
+    reveal: [users, lb, click_svc, clicks, flink, olap, archive, advertisers, query_svc]
+  - phase: deep_dive
+    title: "Scale, accuracy and fast queries"
+    say: "Deep dives: ingesting peaks, making counts accurate and idempotent, and fast queries."
+    points: ["Partitioned stream", "Click id dedupe + batch reconciliation", "Pre-aggregated OLAP"]
+  - phase: tradeoffs
+    title: "Wrap up"
+    say: "Streaming gives near-real-time counts, the batch job gives exact ones; billing uses the reconciled numbers. Pre-aggregation limits queries to supported dimensions. And logging before redirecting adds a few milliseconds to each click."
+    points: ["Stream + batch", "Fixed dimensions", "Log then redirect"]
+deep_dives:
+  - id: ingest-scale
+    title: "Handling click peaks"
+    question: "A Super Bowl ad drives a hundred thousand clicks a second. How does the system keep up?"
+    asks: ["How do you scale click ingestion?", "What about hot ads?"]
+    answer: "The click service is stateless and only writes to Kafka, so it scales horizontally. Kafka is partitioned by ad id for ordered aggregation, but one hot ad can overload its partition, so for hot ads we salt the key with a small random suffix to spread across partitions and merge the partial counts in the aggregation step."
+    points: ["Stateless click service → Kafka", "Partition by ad id", "Salt hot ad keys, merge later"]
+    options:
+      - { level: bad, idea: "Write each click to a database row", why: "A hundred thousand writes a second and hot rows." }
+      - { level: good, idea: "Kafka partitioned by ad id", why: "Scales overall, but one viral ad overloads one partition." }
+      - { level: great, idea: "Kafka with salted keys for hot ads and a merge step", why: "Load spreads evenly even for a single viral ad." }
+  - id: accuracy
+    title: "Accurate, deduplicated counts"
+    question: "Advertisers pay per click. How do you avoid double counting and make sure no click is lost?"
+    asks: ["How do you guarantee exactly-once counting?", "How do you reconcile click counts?", "How do you handle click fraud?"]
+    answer: "Each click gets an id at the redirect, from a signed impression id so a user can't replay it. Flink dedupes on click id within a window and uses checkpoints with Kafka offsets for exactly-once state. Raw events also land in S3, and a nightly batch job recomputes counts and corrects the aggregates; billing uses the reconciled numbers. Fraud filters drop bot-like patterns before counting."
+    points: ["Signed impression → click id", "Flink dedupe + checkpoints", "Nightly batch reconciliation", "Fraud filtering"]
+    options:
+      - { level: bad, idea: "Count events as they arrive", why: "Retries and replays inflate counts." }
+      - { level: good, idea: "Dedupe by click id in the stream", why: "Mostly right, but bugs and outages leave errors uncorrected." }
+      - { level: great, idea: "Stream dedupe with exactly-once checkpoints plus batch reconciliation", why: "Fast numbers that are corrected to exact for billing." }
+  - id: fast-queries
+    title: "Fast queries over time ranges"
+    question: "An advertiser asks for clicks per minute on their ad over the last month. How is that fast?"
+    asks: ["How do you serve analytics queries quickly?", "Where do you store the aggregates?"]
+    answer: "Pre-aggregate: the stream writes counts per ad per minute, and rollups produce hourly and daily counts. Queries pick the coarsest granularity that answers them, so a month at minute level is about forty thousand rows for one ad, and a month at day level is thirty. The aggregates live in a columnar OLAP store like ClickHouse or Druid, partitioned by time and sorted by ad id."
+    points: ["Minute counts per ad", "Hour/day rollups", "Columnar OLAP sorted by ad"]
+    options:
+      - { level: bad, idea: "Count raw events on each query", why: "Scans billions of events." }
+      - { level: good, idea: "Minute aggregates in a row database", why: "Fine for small ranges, slow for long ones." }
+      - { level: great, idea: "Multi-granularity rollups in a columnar OLAP store", why: "Sub-second queries over any range." }
+rubric:
+  requirements: ["Record + redirect", "Query by time", "Accurate counts"]
+  estimation: ["~10k clicks/s, 100k peak", "Pre-aggregate by minute", "Raw for reconciliation"]
+  api: ["302 redirect", "Query by range", "Granularity"]
+  data_model: ["Kafka events", "Minute counts in OLAP", "Raw in S3"]
+  high_level: ["Click → Kafka → redirect", "Flink dedupe + aggregate", "OLAP queries + batch reconcile"]
+  deep_dive: ["Partitioned stream", "Click id dedupe + batch reconciliation", "Pre-aggregated OLAP"]
+  tradeoffs: ["Stream + batch", "Fixed dimensions", "Log then redirect"]
+pitfalls:
+  - "Writing every click to a transactional database."
+  - "No deduplication by click id."
+  - "Querying raw events for every dashboard."
+levels:
+  mid: "Log clicks, count them, serve counts."
+  senior: "Kafka + stream aggregation with dedupe, pre-aggregated OLAP, batch reconciliation."
+  staff: "Hot-key salting, exactly-once semantics end to end, fraud detection, and late events."
+reference:
+  blocks:
+    - ["users", "client", 0, 0, {"label": "Users clicking ads", "rps": 30000, "readRatio": 0}]
+    - ["lb", "load_balancer", 260, 0, {"label": "Click LB", "tech": "AWS ALB"}]
+    - ["click_svc","service",520,0,{"label":"Click redirect service","tech":"Go service","note":"Log event, 302 to advertiser","replicas":50}]
+    - ["clicks", "queue", 780, 0, {"label": "click-events", "tech": "Kafka, key = ad_id (salted when hot)"}]
+    - ["flink","worker",1040,0,{"label":"Click aggregator","tech":"Apache Flink","note":"Dedupe by click id, count per minute","replicas":100}]
+    - ["olap","database",1300,0,{"label":"Aggregates","tech":"ClickHouse","note":"(ad_id, minute) counts + rollups","replicas":31}]
+    - ["archive","object_storage",1300,150,{"label":"Raw click archive","tech":"S3 + Spark nightly reconcile","replicas":5}]
+    - ["advertisers", "client", 0, 150, {"label": "Advertiser dashboards", "rps": 500, "readRatio": 1}]
+    - ["query_svc", "service", 260, 150, {"label": "Query service", "tech": "Go service"}]
+  arrows:
+    - ["users", "lb", "GET /click"]
+    - ["lb", "click_svc", "/click"]
+    - ["click_svc", "clicks", "produce click event"]
+    - ["clicks", "flink", "consume partitions"]
+    - ["flink", "olap", "upsert minute counts"]
+    - ["flink", "archive", "raw events for batch"]
+    - ["advertisers", "query_svc", "GET /ads/{id}/clicks"]
+    - ["query_svc", "olap", "aggregate query"]
+# How to defend each block when the interviewer points at it.
+defend:
+  lb: {"why": "Spreads click traffic over stateless redirect servers.", "alternatives": [], "questions": [{"q": "Is the redirect slow?", "a": "It only produces to Kafka asynchronously with a local buffer and returns a 302, a few milliseconds."}]}
+  click_svc: {"why": "Logs a click event and redirects the user to the advertiser.", "alternatives": [], "questions": [{"q": "Kafka is down?", "a": "Buffer locally on disk and keep redirecting; replay when Kafka is back, deduped by click id."}]}
+  clicks: {"why": "Durable, replayable event stream partitioned by ad.", "alternatives": ["Kinesis."], "questions": [{"q": "Why keep events in Kafka for days?", "a": "So we can replay into the aggregator after a bug fix."}]}
+  flink: {"why": "Dedupes by click id and counts per ad per minute with exactly-once checkpoints.", "alternatives": ["Spark Structured Streaming."], "questions": [{"q": "Late-arriving clicks?", "a": "Watermarks allow a few minutes of lateness; later events are fixed by the nightly batch."}]}
+  olap: {"why": "Columnar store built for fast aggregate queries over time.", "alternatives": ["Apache Druid or Pinot."], "questions": [{"q": "Why not Postgres?", "a": "Billions of rows with range aggregation are what columnar stores are built for; Postgres would need heavy partitioning."}]}
+  archive: {"why": "Raw events for the nightly exact recomputation and audits.", "alternatives": ["BigQuery."], "questions": [{"q": "Which numbers does billing use?", "a": "The reconciled batch numbers; the stream is for live dashboards."}]}
+  query_svc: {"why": "Translates advertiser queries into OLAP queries at the right granularity.", "alternatives": [], "questions": [{"q": "An advertiser queries a year by minute?", "a": "Cap the number of points returned and pick hourly or daily rollups for long ranges."}]}

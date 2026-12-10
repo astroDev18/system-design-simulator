@@ -1,0 +1,143 @@
+id: job-scheduler
+title: "Distributed job scheduler (Airflow / cron)"
+difficulty: hard
+tags: ["scheduling", "reliability"]
+names: ["job scheduler", "airflow", "cron service", "task scheduler", "distributed cron"]
+keywords: ["jobs", "job", "schedule", "cron", "tasks", "run at", "recurring", "retries", "workers", "delayed"]
+prompt: "Design a service where teams schedule jobs to run once at a time or on a cron schedule, executed reliably on a worker fleet with retries and visible status."
+patterns: ["pattern-long-running-tasks", "tech-kafka", "pattern-multi-step"]
+core_entities:
+  - "Job: definition, schedule (cron or one-off), payload, owner"
+  - "Execution: one run of a job at a scheduled time, with status and attempts"
+  - "Worker"
+requirements:
+  functional:
+    - "Create a job: one-off at a time, or recurring via cron."
+    - "Run each execution at about its scheduled time."
+    - "Retry failures with backoff; show status and history."
+  non_functional:
+    - "Every scheduled run happens (at least once); no silent misses."
+    - "Runs start within a few seconds of their time."
+    - "Scale to millions of executions per day."
+    - "Jobs must be idempotent; we avoid duplicates but can't promise exactly once."
+  out_of_scope:
+    - "DAG dependencies between jobs (mention as an extension), the job code itself."
+estimates:
+  - { label: "Jobs", value: "~10M scheduled jobs" }
+  - { label: "Executions", value: "~100M executions/day ≈ 1.2k/s, with peaks on the hour (~10x)" }
+  - { label: "Lookahead", value: "Executions due in the next few minutes: tens of thousands" }
+api:
+  - "POST /jobs {schedule: cron | run_at, payload, retries}"
+  - "GET /jobs/{id}/executions"
+  - "DELETE /jobs/{id}"
+data_model:
+  - "jobs: id, owner, cron_expr | run_at, payload, max_retries"
+  - "executions: job_id, scheduled_at (PK together), status (pending|queued|running|succeeded|failed), attempt, worker_id, lease_until"
+  - "index on (scheduled_at, status) for the scheduler's scan"
+steps:
+  - phase: requirements
+    title: "Schedule, run, retry"
+    say: "Create one-off and cron jobs, run each at about its time, retry failures and show history. The promise is at-least-once, with no silent misses, and jobs must be idempotent since a crash mid-run means a retry."
+    points: ["One-off + cron", "At least once", "Idempotent jobs"]
+  - phase: estimation
+    title: "Bursty on the hour"
+    say: "A hundred million executions a day is about twelve hundred a second, but cron schedules cluster on the hour and minute, so peaks are ten times that. Only executions due in the next few minutes need to be hot."
+    points: ["~1.2k executions/s", "~10x peaks on the hour", "Small hot window"]
+  - phase: api
+    title: "Jobs and executions"
+    say: "Create a job with a cron expression or a run-at time, list its executions with status, and delete it. Execution history is the user's window into reliability."
+    points: ["POST /jobs", "GET executions", "DELETE job"]
+  - phase: data_model
+    title: "Executions as rows"
+    say: "Jobs hold definitions. Each run is an execution row keyed by job and scheduled time, with a status, attempt count and a lease. Creating the next execution of a cron job when the current one is scheduled keeps the table small."
+    points: ["Execution per run", "Lease for running", "Index on scheduled_at"]
+  - phase: high_level
+    title: "Scheduler, queue, workers"
+    say: "A scheduler scans for executions due in the next minute and pushes them onto a queue, with a delay for the exact time. Workers pull, take a lease, run the job, and report the result; failures are re-queued with backoff. A watchdog re-queues executions whose lease expired."
+    points: ["Scan due executions", "Queue with delays", "Leased workers + watchdog"]
+    reveal: [teams, lb, api, db, replicas, scheduler, queue, workers, ticks]
+  - phase: deep_dive
+    title: "No misses, no double runs, hot minutes"
+    say: "Deep dives: making sure nothing is missed, avoiding duplicate runs, and handling the top-of-hour spike."
+    points: ["Two-level scheduling", "Leases + idempotency keys", "Jitter + scale"]
+  - phase: tradeoffs
+    title: "Wrap up"
+    say: "At-least-once with idempotent jobs is honest; exactly-once would need the job's side effects in our transaction. The scan-and-queue design adds a short lookahead delay but keeps the database scan cheap. Leases trade a slower recovery for safety."
+    points: ["At least once + idempotency", "Lookahead window", "Lease timeouts"]
+deep_dives:
+  - id: no-misses
+    title: "Never missing a run"
+    question: "How do you make sure a job scheduled for 3:00 actually runs, even if a scheduler or worker dies?"
+    asks: ["How do you guarantee jobs run on time?", "What if the scheduler crashes?", "How do you handle worker failures?"]
+    answer: "Durable state first: every execution is a row before it runs. The scheduler, which can run as several instances each owning a partition of jobs, scans for executions due in the next minute and enqueues them with a delay to the exact second, marking them queued. A worker takes a lease when it starts. If a worker dies, the lease expires and a watchdog puts it back. If the scheduler dies, another instance takes its partition and the next scan picks up anything still pending."
+    points: ["Execution row before running", "Scan a short lookahead, enqueue with delay", "Leases + watchdog", "Partitioned schedulers with takeover"]
+    options:
+      - { level: bad, idea: "One cron process with a timer per job", why: "One crash loses every scheduled run, and it can't scale." }
+      - { level: good, idea: "Poll the database every second for due jobs", why: "Durable, but heavy scans at scale and slow under load." }
+      - { level: great, idea: "Durable executions, short-lookahead scan into a delay queue, leases and a watchdog", why: "Nothing is lost, timing is precise, and scans stay cheap." }
+  - id: duplicates
+    title: "Avoiding duplicate runs"
+    question: "Can a job run twice? How do you prevent it?"
+    asks: ["How do you avoid running a job twice?", "Is it exactly once?"]
+    answer: "It can, in rare cases: a worker finishes the job but dies before reporting, and the lease expires. So we promise at-least-once and minimize duplicates: claiming an execution is a conditional update from queued to running with a lease, so two workers can't both claim it, and we pass a stable execution id as an idempotency key so the job's own side effects can dedupe. Exactly-once isn't possible without the job's effects inside our transaction."
+    points: ["Conditional claim with lease", "Execution id as idempotency key", "Honest at-least-once"]
+    options:
+      - { level: bad, idea: "Promise exactly once", why: "A crash between doing the work and recording it makes that impossible to keep." }
+      - { level: good, idea: "Distributed lock per execution", why: "Prevents concurrent runs but not the crash-before-ack case." }
+      - { level: great, idea: "Conditional claim, leases, and an idempotency key handed to the job", why: "Concurrent duplicates impossible, crash duplicates harmless." }
+  - id: top-of-hour
+    title: "The top-of-hour spike"
+    question: "A million jobs are all scheduled for midnight. What happens?"
+    asks: ["How do you handle many jobs scheduled at the same time?", "What about thundering herds at midnight?"]
+    answer: "Enqueue ahead: the lookahead scan has already queued them a minute early with a delay, so the database isn't scanned at the spike. Workers autoscale on queue depth and pre-scale before known peaks. Where the user allows it, add jitter so 'hourly' jobs spread across the hour. And per-tenant rate limits keep one customer's million jobs from starving everyone else."
+    points: ["Enqueue ahead with delays", "Pre-scale workers", "Jitter for flexible jobs", "Per-tenant limits"]
+    options:
+      - { level: bad, idea: "Scan and start everything at midnight", why: "The scan and the worker fleet both collapse." }
+      - { level: good, idea: "Big enough fleet for the peak", why: "Works but idles expensively the other 59 minutes." }
+      - { level: great, idea: "Lookahead enqueue, autoscaling on depth, jitter and fairness limits", why: "Spikes are smoothed and one tenant can't starve others." }
+rubric:
+  requirements: ["One-off + cron", "At least once", "Idempotent jobs"]
+  estimation: ["~1.2k executions/s", "~10x peaks on the hour", "Small hot window"]
+  api: ["POST /jobs", "GET executions", "DELETE job"]
+  data_model: ["Execution per run", "Lease for running", "Index on scheduled_at"]
+  high_level: ["Scan due executions", "Queue with delays", "Leased workers + watchdog"]
+  deep_dive: ["Two-level scheduling", "Leases + idempotency keys", "Jitter + scale"]
+  tradeoffs: ["At least once + idempotency", "Lookahead window", "Lease timeouts"]
+pitfalls:
+  - "Keeping schedules only in memory."
+  - "Promising exactly-once execution."
+  - "Scanning the whole executions table every second."
+levels:
+  mid: "Jobs stored, a scheduler that starts them, workers that run them."
+  senior: "Durable executions, short-lookahead scan into a delay queue, leases with a watchdog, at-least-once with idempotency."
+  staff: "Partitioned scheduler ownership, fairness across tenants, DAG dependencies and backfills."
+reference:
+  blocks:
+    - ["teams", "client", 0, 0, {"label": "Teams + services", "rps": 3000, "readRatio": 0.6}]
+    - ["lb", "load_balancer", 260, 0, {"label": "API LB (L7)", "tech": "AWS ALB"}]
+    - ["api","service",520,0,{"label":"Job API","tech":"Go service","note":"Create jobs, show executions","replicas":5}]
+    - ["db","database",1040,0,{"label":"Jobs + executions","tech":"Postgres, partitioned by scheduled_at","note":"Index (scheduled_at, status)","replicas":3}]
+    - ["replicas", "read_replica", 780, 0, {"label": "Read replicas", "tech": "Postgres replicas", "note": "Execution history pages"}]
+    - ["scheduler","worker",260,150,{"label":"Scheduler","tech":"Go, partition-owned instances","note":"Scans next minute, enqueues with delay","replicas":5}]
+    - ["queue", "queue", 520, 150, {"label": "due-executions", "tech": "SQS with delivery delay (or Redis ZSET)"}]
+    - ["workers","worker",780,150,{"label":"Job workers","tech":"Kubernetes pods, autoscaled on depth","note":"Lease, run, report","replicas":5}]
+    - ["ticks", "client", 0, 150, {"label": "Minute ticks (EventBridge)", "rps": 1500, "readRatio": 0}]
+  arrows:
+    - ["teams", "lb", "HTTPS /jobs"]
+    - ["lb", "api", "/jobs, /executions"]
+    - ["api", "db", "writes", "insert job + first execution"]
+    - ["api", "replicas", "reads", "execution history"]
+    - ["ticks", "scheduler", "every minute per partition"]
+    - ["scheduler", "queue", "enqueue due executions"]
+    - ["queue", "workers", "receive at scheduled time"]
+    - ["workers", "db", "claim lease, write result, next run"]
+# How to defend each block when the interviewer points at it.
+defend:
+  lb: {"why": "One entry for the job API.", "alternatives": ["Envoy."], "questions": [{"q": "Does job traffic go through it?", "a": "Only job creation and history; executions flow scheduler → queue → workers."}]}
+  api: {"why": "Validates schedules, writes jobs and their first execution, and shows history.", "alternatives": [], "questions": [{"q": "How do you validate a cron expression?", "a": "Parse it on create and compute the next run time; reject expressions that fire more often than the tenant's limit."}]}
+  db: {"why": "Executions are durable state with status transitions and leases, so a relational database with a good index on time and status.", "alternatives": ["Cassandra time-bucketed tables at very large scale."], "questions": [{"q": "Won't the executions table grow forever?", "a": "Partition by scheduled day and drop or archive old partitions after the retention period."}]}
+  replicas: {"why": "History pages read lots of rows and can lag a moment.", "alternatives": [], "questions": [{"q": "Status looks stale?", "a": "History can lag a second; the live status of one execution can read the primary."}]}
+  scheduler: {"why": "Each instance owns a partition of jobs, scans the next minute's due executions and enqueues them with a delay.", "alternatives": ["A single leader with a lease if volume is small."], "questions": [{"q": "A scheduler instance dies?", "a": "Its partition lease expires and another instance takes over; pending executions are picked up on the next scan."}]}
+  queue: {"why": "Holds executions until their exact time and hands each to one worker.", "alternatives": ["Kafka plus a delay mechanism; Redis sorted set by timestamp."], "questions": [{"q": "SQS delays max out at 15 minutes; is that a problem?", "a": "No, the lookahead is one minute, well inside it."}]}
+  workers: {"why": "Claim an execution with a lease, run it, and record the result or schedule a retry.", "alternatives": [], "questions": [{"q": "A job runs longer than its lease?", "a": "The worker heartbeats to extend the lease while it's running."}]}
+  ticks: {"why": "A managed timer wakes each scheduler partition every minute, so the scheduler itself has no long-lived timers to lose.", "alternatives": ["Kubernetes CronJob."], "questions": [{"q": "Why not a sleep loop?", "a": "A crashed loop stops silently; an external tick plus durable state always resumes."}]}

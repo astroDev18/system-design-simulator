@@ -1,0 +1,148 @@
+id: metrics-monitoring
+title: "Metrics monitoring and alerting (Datadog)"
+difficulty: hard
+tags: ["time series", "stream processing"]
+names: ["datadog", "prometheus", "metrics monitoring", "monitoring system", "grafana"]
+keywords: ["metrics", "monitoring", "alerts", "alerting", "dashboards", "time series", "cpu", "agents", "hosts", "datapoints"]
+prompt: "Design a monitoring system that collects metrics from hundreds of thousands of hosts, shows dashboards, and fires alerts when a metric crosses a threshold."
+patterns: ["tech-kafka", "tech-flink", "pattern-scaling-writes"]
+core_entities:
+  - "Metric series: name + tags (host, service, region)"
+  - "Datapoint: series, timestamp, value"
+  - "Alert rule: query, threshold, duration, notification target"
+  - "Alert state: ok | pending | firing"
+requirements:
+  functional:
+    - "Ingest metrics from agents on every host."
+    - "Query and graph metrics over time with tag filters and aggregations."
+    - "Define alert rules and notify when they fire."
+  non_functional:
+    - "Ingest ~10M datapoints/s."
+    - "Dashboards over the last hour load in about a second."
+    - "Alerts fire within a minute of the condition."
+    - "Losing a few datapoints is OK; losing an alert is not."
+  out_of_scope:
+    - "Logs and traces (mention), anomaly detection models."
+estimates:
+  - { label: "Hosts", value: "~500k hosts × ~200 metrics every 10 s ≈ 10M datapoints/s" }
+  - { label: "Storage", value: "~10M/s × ~2 bytes compressed (Gorilla) ≈ 1.7 TB/day raw; downsample older data" }
+  - { label: "Series", value: "~100M active series: cardinality is the real limit" }
+api:
+  - "POST /intake (agent batches of datapoints)"
+  - "GET /query?q=avg:cpu{service:api} by {host}&from&to"
+  - "POST /alerts {query, threshold, for: 5m, notify}"
+data_model:
+  - "time-series DB: series id → compressed chunks of (ts, value), partitioned by time and series"
+  - "series index: tag → series ids (inverted index for filtering)"
+  - "rollups: 1-min and 1-hour aggregates for older ranges"
+  - "alert rules + state in Postgres"
+steps:
+  - phase: requirements
+    title: "Ingest, graph, alert"
+    say: "Collect metrics from every host, query them for dashboards with tags and aggregations, and alert on thresholds. Ingest volume is enormous, dashboards must be fast, and alerts must be reliable even if some datapoints are lost."
+    points: ["Ingest / query / alert", "Huge write volume", "Reliable alerts"]
+  - phase: estimation
+    title: "Ten million points a second"
+    say: "Half a million hosts with a couple of hundred metrics every ten seconds is ten million datapoints a second. With time-series compression that's under two terabytes a day. The real limit is series cardinality from tags."
+    points: ["~10M points/s", "~1.7 TB/day compressed", "Cardinality limits"]
+  - phase: api
+    title: "Batched intake, query language"
+    say: "Agents send batches of datapoints. Dashboards use a query with a metric, tag filters, an aggregation and a time range. Alerts are rules over the same query language."
+    points: ["Batched intake", "Tag filters + aggregation", "Alert rules"]
+  - phase: data_model
+    title: "Series, compressed chunks, rollups"
+    say: "A series is a metric plus its tags. Datapoints are stored in compressed chunks per series and time window, using delta-of-delta timestamps and XOR values. Older data is kept as minute and hour rollups. An inverted index maps tags to series."
+    points: ["Series = metric + tags", "Gorilla compression", "Rollups + tag index"]
+  - phase: high_level
+    title: "Intake, Kafka, TSDB, alert evaluator"
+    say: "Agents batch to intake servers, which validate and write to Kafka partitioned by series. Ingesters consume and write compressed chunks into a time-series database. A query service reads the TSDB and rollups for dashboards. A streaming alert evaluator consumes the same Kafka stream, evaluates rules over windows, and sends notifications."
+    points: ["Intake → Kafka", "Ingesters → TSDB", "Streaming alert evaluation"]
+    reveal: [agents, intake_lb, intake, stream, ingesters, tsdb, alerter, notify, users, query_svc]
+  - phase: deep_dive
+    title: "Write path, fast queries, reliable alerts"
+    say: "Deep dives: absorbing ten million points a second, fast dashboard queries, and alerting that doesn't miss."
+    points: ["Batch + partition + compress", "Rollups + tag index", "Streaming evaluation + dedupe"]
+  - phase: tradeoffs
+    title: "Wrap up"
+    say: "Downsampling loses detail on old data in exchange for cheap long-range queries. Streaming alerts are fast but need care with late data. And limiting cardinality protects the system but restricts what tags customers can use."
+    points: ["Downsampling", "Streaming vs query alerts", "Cardinality limits"]
+deep_dives:
+  - id: write-path
+    title: "Ingesting ten million points a second"
+    question: "How do you ingest ten million datapoints a second without falling over?"
+    asks: ["How do you scale metrics ingestion?", "How do you store time series efficiently?"]
+    answer: "Agents batch and compress datapoints and send every ten seconds. Stateless intake servers validate and write to Kafka partitioned by series id, which buffers bursts and lets ingesters scale. Ingesters keep the current window of each series in memory, compress with Gorilla-style delta-of-delta and XOR encoding to around two bytes a point, and flush chunks to the time-series store. Write-ahead via Kafka means an ingester crash just replays."
+    points: ["Batch at agents", "Kafka by series", "In-memory window + Gorilla compression", "Replay from Kafka on crash"]
+    options:
+      - { level: bad, idea: "Insert each datapoint as a row in a relational DB", why: "Ten million inserts a second with indexes; impossible." }
+      - { level: good, idea: "Write straight into a time-series DB", why: "Works until a burst or a slow node backs everything up." }
+      - { level: great, idea: "Batched intake, Kafka buffer, compressing ingesters into a TSDB", why: "Absorbs bursts, scales horizontally and stores compactly." }
+  - id: queries
+    title: "Fast dashboard queries"
+    question: "A dashboard shows average CPU by host for a service over the last week. How does that load in a second?"
+    asks: ["How do you query metrics quickly?", "How do you handle long time ranges?"]
+    answer: "Two things. First, a tag index: an inverted index from tag values to series ids finds the few thousand series for that service without scanning. Second, rollups: for a week, read precomputed one-minute or five-minute aggregates instead of raw ten-second points, so we read hundreds of points per series instead of tens of thousands. Recent data comes from ingester memory, older from the store, and results are cached per dashboard."
+    points: ["Inverted tag index", "Pick rollup by range", "Recent from memory", "Cache dashboard queries"]
+    options:
+      - { level: bad, idea: "Scan raw points for all series and filter", why: "Reads billions of points." }
+      - { level: good, idea: "Tag index over raw data", why: "Finds the right series, but a week of raw points is still slow." }
+      - { level: great, idea: "Tag index plus rollups chosen by time range", why: "Few series, few points, sub-second." }
+  - id: alerting
+    title: "Alerts that don't miss"
+    question: "How do you make sure an alert fires within a minute, and doesn't spam or get lost?"
+    asks: ["How does alerting work?", "Do you evaluate alerts by querying the database?"]
+    answer: "Evaluate rules on the stream rather than by querying the database every minute: an alert evaluator consumes the Kafka stream, keeps windowed aggregates per rule, and moves each alert through pending to firing after the condition holds for its duration. State transitions are stored durably, notifications are sent with an idempotency key per alert and transition, and repeated notifications are suppressed until resolved. A missing-data rule alerts when a host stops reporting."
+    points: ["Streaming windowed evaluation", "pending → firing with duration", "Durable state + idempotent notify", "No-data alerts"]
+    options:
+      - { level: bad, idea: "Cron job queries every rule every minute", why: "Millions of queries a minute on the store, and slow." }
+      - { level: good, idea: "Query-based evaluation with caching", why: "Works at small scale, lags and costs at large scale." }
+      - { level: great, idea: "Streaming evaluation with durable alert state and deduped notifications", why: "Fast, cheap, and each transition notified once." }
+rubric:
+  requirements: ["Ingest / query / alert", "Huge write volume", "Reliable alerts"]
+  estimation: ["~10M points/s", "~1.7 TB/day compressed", "Cardinality limits"]
+  api: ["Batched intake", "Tag filters + aggregation", "Alert rules"]
+  data_model: ["Series = metric + tags", "Gorilla compression", "Rollups + tag index"]
+  high_level: ["Intake → Kafka", "Ingesters → TSDB", "Streaming alert evaluation"]
+  deep_dive: ["Batch + partition + compress", "Rollups + tag index", "Streaming evaluation + dedupe"]
+  tradeoffs: ["Downsampling", "Streaming vs query alerts", "Cardinality limits"]
+pitfalls:
+  - "Storing datapoints as rows in a relational database."
+  - "No rollups for long time ranges."
+  - "Evaluating alerts by querying the store every minute."
+  - "Ignoring cardinality."
+levels:
+  mid: "Collect metrics into a time-series store and graph them, with threshold alerts."
+  senior: "Kafka-buffered ingest with compression, tag index and rollups, streaming alert evaluation."
+  staff: "Cardinality controls, multi-tenant isolation, and late or out-of-order data in alerts."
+reference:
+  blocks:
+    - ["agents", "client", 0, 0, {"label": "Host agents", "rps": 50000, "readRatio": 0}]
+    - ["intake_lb", "load_balancer", 260, 0, {"label": "Intake LB", "tech": "AWS NLB"}]
+    - ["intake","service",520,0,{"label":"Intake servers","tech":"Go, validate + batch","replicas":84}]
+    - ["stream", "queue", 780, 0, {"label": "metrics-stream", "tech": "Kafka, key = series id"}]
+    - ["ingesters","worker",1040,0,{"label":"Ingesters","tech":"Go, Gorilla compression","note":"In-memory windows → chunks","replicas":167}]
+    - ["tsdb","database",1300,0,{"label":"Time-series store","tech":"Cassandra chunks (or M3DB / VictoriaMetrics)","note":"Raw + rollups, tag index","replicas":51}]
+    - ["alerter","worker",1040,150,{"label":"Alert evaluator","tech":"Flink","note":"Windowed rules, pending → firing","replicas":167}]
+    - ["notify","service",1300,150,{"label":"Notifications","tech":"PagerDuty / Slack / email (external)","replicas":84}]
+    - ["users", "client", 0, 150, {"label": "Dashboards", "rps": 2000, "readRatio": 1}]
+    - ["query_svc","service",260,150,{"label":"Query service","tech":"Go service + result cache","replicas":4}]
+  arrows:
+    - ["agents", "intake_lb", "HTTPS batched datapoints"]
+    - ["intake_lb", "intake", "batches"]
+    - ["intake", "stream", "produce by series"]
+    - ["stream", "ingesters", "consume partitions"]
+    - ["ingesters", "tsdb", "flush compressed chunks"]
+    - ["stream", "alerter", "same stream"]
+    - ["alerter", "notify", "alert transitions (idempotent)"]
+    - ["users", "query_svc", "dashboard queries"]
+    - ["query_svc", "tsdb", "tag index + rollups"]
+# How to defend each block when the interviewer points at it.
+defend:
+  intake_lb: {"why": "Spreads agent batches across intake servers.", "alternatives": [], "questions": [{"q": "Why L4?", "a": "High volume of simple requests; L4 is cheap and fast."}]}
+  intake: {"why": "Validates, authenticates and forwards batches to Kafka.", "alternatives": [], "questions": [{"q": "A customer suddenly sends 10x?", "a": "Per-tenant rate limits and cardinality limits at intake, so one tenant can't hurt others."}]}
+  stream: {"why": "Buffers bursts and decouples ingest, storage and alerting.", "alternatives": ["Kinesis."], "questions": [{"q": "Why key by series?", "a": "All points of a series reach the same ingester and alert partition, in order."}]}
+  ingesters: {"why": "Compress recent points in memory and flush chunks.", "alternatives": [], "questions": [{"q": "An ingester crashes?", "a": "Its partitions are reassigned and the new owner replays Kafka from the last flushed offset."}]}
+  tsdb: {"why": "Stores compressed chunks and rollups, with a tag index for queries.", "alternatives": ["Prometheus with Thanos/Cortex; InfluxDB."], "questions": [{"q": "How long do you keep data?", "a": "Raw for about two weeks, minute rollups for months, hourly for a year or more."}]}
+  alerter: {"why": "Evaluates rules on the stream with windowed state.", "alternatives": [], "questions": [{"q": "Late datapoints?", "a": "Allow a short lateness window; alerts are evaluated after it closes."}]}
+  notify: {"why": "Delivers alerts where on-call people are.", "alternatives": [], "questions": [{"q": "Alert flapping?", "a": "Require the condition to hold for its duration and add hysteresis before resolving."}]}
+  query_svc: {"why": "Parses queries, uses the tag index, picks rollups and caches results.", "alternatives": [], "questions": [{"q": "Many dashboards refresh every 10 s?", "a": "Cache results keyed by query and time bucket, so identical panels share work."}]}

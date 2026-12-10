@@ -1,0 +1,170 @@
+# Patterns: the recurring problems behind most system design questions.
+# Each card: triggers, a one-line answer first, then detail.
+
+- id: pattern-scaling-reads
+  kind: pattern
+  title: Scaling reads
+  triggers:
+    - "What happens when a hot cache key expires and everyone hits the database?"
+    - "Reads are 100x writes, how do you scale it?"
+    - "The database can't keep up with the read traffic."
+    - "How would you make this lookup fast at 20k queries a second?"
+    - "How do you handle a hot key that everyone reads?"
+    - "How would you get read latency under 100 milliseconds?"
+  answer:
+    - "In one line: stop reads as early as possible: CDN at the edge, a cache in front of the database, read replicas behind that, and only then shard."
+    - "First I'd fix the query itself: the right index, and denormalise the read path so one request is one lookup, not a join across tables."
+    - "Cache-aside in Redis with a TTL sized to how stale the data may be, and delete the key on write. With skewed traffic a 90% hit rate means the database sees a tenth of the reads."
+    - "Read replicas for what can't be cached; they lag by milliseconds, so reads right after your own write go to the primary."
+    - "Hot keys: replicate the key across cache nodes, or keep a tiny in-process cache for a second or two, and collapse concurrent misses into one database read."
+  followups:
+    - q: "How fresh does the cache need to be?"
+      a: "I'd ask product. Availability or prices can be a few seconds stale; balances or seat holds can't, so those skip the cache or are checked again at write time."
+    - q: "What happens when the cache goes down?"
+      a: "Every read falls through to the database at once. Size the database to survive that for a while, or rate-limit misses and serve stale data while the cache warms."
+    - q: "Cache stampede when a popular key expires?"
+      a: "Only one request rebuilds it (a lock or request coalescing), others get the old value; or refresh popular keys before they expire, with jittered TTLs."
+  numbers:
+    - "Redis: ~100k simple ops/s per node, sub-millisecond"
+    - "Postgres primary: a few thousand writes/s, tens of thousands of indexed reads/s"
+  related: [tech-redis, concept-caching, concept-replication]
+
+- id: pattern-scaling-writes
+  kind: pattern
+  title: Scaling writes
+  triggers:
+    - "How do you handle 100k writes a second?"
+    - "The primary database is the bottleneck for writes."
+    - "How would you shard this?"
+    - "What if writes spike 10x?"
+    - "How do you ingest this many events?"
+  answer:
+    - "In one line: spread writes across partitions with a good key, absorb spikes with a queue, and batch or pre-aggregate so fewer writes hit the store."
+    - "Shard by a key that spreads load evenly and keeps a request on one shard, like user_id; avoid keys like country or time that make hot shards."
+    - "Put Kafka in front for bursty writes: accept fast, process at the store's pace, and the log gives replay."
+    - "Batch: write counters in memory and flush every second, or roll events up in Flink, so a million clicks becomes a few thousand writes."
+    - "Pick a store built for writes when it fits: Cassandra or DynamoDB scale writes by adding nodes, at the cost of joins and multi-row transactions."
+  followups:
+    - q: "One celebrity or hot item gets all the writes?"
+      a: "Split the hot key: write to key#0..key#N and sum on read, or buffer in memory and flush. Detect hot keys from metrics instead of guessing."
+    - q: "How do you reshard later?"
+      a: "Consistent hashing or many small logical shards mapped to fewer physical ones, so moving data is moving whole logical shards, with dual writes and a backfill during the move."
+  related: [concept-sharding, tech-kafka, tech-cassandra, concept-consistent-hashing]
+
+- id: pattern-contention
+  kind: pattern
+  title: Dealing with contention (double booking)
+  triggers:
+    - "How do you stop two users buying the last item?"
+    - "Two people book the same seat at the same time."
+    - "How do you prevent double booking?"
+    - "How do you avoid overselling inventory?"
+    - "Two withdrawals at the same time could overdraw the account."
+  answer:
+    - "In one line: make the check and the update one atomic step in the database: a conditional update or a row lock in a transaction, and let the loser fail cleanly."
+    - "Simplest: UPDATE inventory SET qty = qty - 1 WHERE item = ? AND qty >= 1, and check the row count. No read-then-write race."
+    - "When several rows must change together (an order with many items), one transaction with SELECT ... FOR UPDATE on those rows, locked in a consistent order to avoid deadlocks."
+    - "Optimistic: a version column, update WHERE version = the one I read, retry on conflict. Good when conflicts are rare."
+    - "For holds that last minutes (a seat in checkout), a reservation row with an expiry, or a Redis key with a TTL, so abandoned holds release themselves."
+  followups:
+    - q: "Why not a distributed lock in Redis?"
+      a: "If the data lives in one database, its own locks are simpler and correct. A Redis lock adds a second system that can disagree with the database; I'd use one only for coordinating work across systems, with fencing tokens."
+    - q: "What if the items are in different databases?"
+      a: "Then no single transaction: reserve in each with an expiry, confirm all, and release on failure, a saga. Or keep the contended data in one place by design."
+    - q: "A flash sale with a million people on one item?"
+      a: "Don't let them all hit one row. Put buyers in a queue and admit a few at a time, or pre-split stock into buckets and decrement any bucket with stock left."
+  never_say:
+    - "Check the quantity, then update it in a separate step"
+  related: [pattern-multi-step, tech-postgres, concept-transactions]
+
+- id: pattern-real-time-updates
+  kind: pattern
+  title: Real-time updates
+  triggers:
+    - "How do clients get updates in real time?"
+    - "WebSockets or polling?"
+    - "How do you push a change to millions of connected users?"
+    - "How would you build live comments or a live score?"
+    - "SSE versus WebSockets?"
+  answer:
+    - "In one line: clients hold a connection to a gateway tier, and a pub/sub layer delivers each update to the gateways whose clients care about it."
+    - "Transport: polling if seconds are fine, Server-Sent Events if the server only pushes, WebSockets if the client also sends a lot. All work through standard load balancers."
+    - "Gateways are stateful and dumb: hold sockets, track subscriptions, write messages out. Scale by connection count, tens of thousands per box."
+    - "Routing: gateways subscribe to topics (Redis Pub/Sub, NATS) for the things their clients watch, or a session map records which gateway each user is on and workers push to it."
+    - "Clients reconnect with backoff and resync from a snapshot plus a version or sequence number, so missed messages don't matter."
+  followups:
+    - q: "One topic with a million viewers?"
+      a: "Publish once, each gateway gets it once and fans out locally, so it's about a hundred deliveries then local writes. Conflate updates per client so slow clients get the latest, not every one."
+    - q: "How do you deploy stateful gateways?"
+      a: "Drain: stop new connections, tell clients to reconnect in waves with jitter, then stop. Otherwise you get a reconnect storm."
+    - q: "Why not let gateways read Kafka directly?"
+      a: "Each would read every partition to find its few subscribers. Kafka stays the durable log; a lighter pub/sub does the fan-out."
+  related: [concept-load-balancers, tech-redis, tech-kafka, live-odds, chat]
+
+- id: pattern-multi-step
+  kind: pattern
+  title: Multi-step processes (sagas and workflows)
+  triggers:
+    - "The order has to reserve inventory, charge the card and book a driver. What if one step fails?"
+    - "How do you handle a distributed transaction?"
+    - "What's a saga?"
+    - "Would you use two-phase commit?"
+    - "How do you orchestrate a long workflow across services?"
+  answer:
+    - "In one line: break it into steps that each commit locally, with a compensating action for each, run by a durable orchestrator that remembers where it got to."
+    - "Each step is idempotent, keyed by the order id, so retries are safe. Each has an undo: release inventory, refund the charge."
+    - "The orchestrator's state is durable: a workflow engine like Temporal or Step Functions, or a state machine in a database table, so a crash resumes instead of starting over."
+    - "I'd avoid two-phase commit across services: it blocks while the coordinator is down and most managed stores don't support it."
+    - "Order the steps so the hardest to undo goes last: reserve, then charge, then confirm."
+  followups:
+    - q: "Orchestration or choreography?"
+      a: "Orchestration when the flow matters and you want one place to see an order's state; choreography (services reacting to events) for loose fan-out like notifications. Choreography gets hard to follow past three or four steps."
+    - q: "The compensation itself fails?"
+      a: "Retry it with backoff, since it's idempotent; after N tries, park it for a human with alerting. Money compensations always end in a reconciliation report."
+  related: [tech-temporal, pattern-contention, pattern-long-running-tasks]
+
+- id: pattern-large-blobs
+  kind: pattern
+  title: Handling large files
+  triggers:
+    - "How do users upload a 5 GB video?"
+    - "Where do you store the files?"
+    - "How do you serve images fast?"
+    - "Should uploads go through your servers?"
+    - "How do you resume a failed upload?"
+  answer:
+    - "In one line: files go straight from the client to object storage with pre-signed URLs; your service only stores metadata and the object key."
+    - "Upload: client asks the API for a pre-signed URL, uploads directly to S3, and S3 notifies us when it lands, so servers never carry the bytes."
+    - "Big files: multipart upload, chunks of 5 to 100 MB in parallel, so a failure retries one chunk, not the whole file."
+    - "Download: through a CDN with signed URLs that expire, so popular files are served at the edge."
+    - "Metadata row with a status (uploading, processing, ready) so the app never points at a half-written object."
+  followups:
+    - q: "How do you know the upload finished?"
+      a: "S3 event notification to a queue, which a worker handles to mark the row ready and kick off processing. The client's own 'done' call is a hint, not the source of truth."
+    - q: "Deduplicate identical files?"
+      a: "Hash the content (per chunk for big files) and store by hash; a new upload of a known hash just adds a reference."
+  numbers:
+    - "S3 multipart: up to 10,000 parts, each 5 MB to 5 GB"
+  related: [pattern-long-running-tasks]
+
+- id: pattern-long-running-tasks
+  kind: pattern
+  title: Long-running tasks
+  triggers:
+    - "Transcoding takes minutes, how do you handle it?"
+    - "Generating the report takes too long for an HTTP request."
+    - "How do you run background jobs?"
+    - "The request times out, what do you do?"
+    - "How does the user know when it's done?"
+  answer:
+    - "In one line: the API records the job and returns a job id right away; workers take it from a queue, and the client polls or is notified when it's done."
+    - "Job row with status and progress, plus a message on a queue (SQS, Kafka) for workers."
+    - "Workers are idempotent and heartbeat; if one dies, the message becomes visible again and another worker picks it up."
+    - "Scale workers on queue depth, not CPU."
+    - "Results go to storage, and the job row points at them; the client gets a webhook, a push, or polls the job id."
+  followups:
+    - q: "A job keeps failing?"
+      a: "Retry with exponential backoff, then move it to a dead-letter queue after N attempts and alert, so one poison job doesn't block the rest."
+    - q: "Some jobs are urgent?"
+      a: "Separate queues by priority with their own workers, so a flood of slow jobs can't starve the urgent ones."
+  related: [pattern-multi-step, tech-kafka, tech-temporal]

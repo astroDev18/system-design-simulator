@@ -1,0 +1,197 @@
+# Core concepts: the building blocks interviewers expect you to explain on the spot.
+
+- id: concept-caching
+  kind: concept
+  title: Caching strategies
+  triggers:
+    - "Where would you add caching?"
+    - "Cache-aside or write-through?"
+    - "How do you invalidate the cache?"
+    - "What eviction policy would you use?"
+  answer:
+    - "In one line: cache-aside by default: read the cache, on a miss read the database and fill the cache, and delete the key when the data changes."
+    - "Write-through writes cache and database together: always fresh, but every write pays twice. Write-behind buffers writes in the cache: fast, but can lose data."
+    - "Layers: browser and CDN for public content, Redis for shared data, an in-process cache for very hot, tiny, rarely changing data."
+    - "Eviction: LRU for most workloads; TTLs bound staleness; jitter TTLs so keys don't all expire together."
+  followups:
+    - q: "Delete or update the key on write?"
+      a: "Delete. Updating races: two writers can leave the older value in the cache. Deleting means the next read loads the fresh value."
+  related: [pattern-scaling-reads, tech-redis]
+
+- id: concept-sharding
+  kind: concept
+  title: Sharding
+  triggers:
+    - "How would you partition the data?"
+    - "What's your shard key?"
+    - "Range or hash partitioning?"
+    - "What about queries across shards?"
+  answer:
+    - "In one line: split data across databases by a key, chosen so load spreads evenly and the common request touches one shard."
+    - "Hash sharding spreads evenly but loses range scans; range sharding keeps ranges together but can make hot shards (everything new lands on the last one)."
+    - "Pick the key from the main access pattern: user_id for user data, conversation_id for messages, region for local inventory."
+    - "Cross-shard queries go to a secondary store built for them (a search index, a warehouse) instead of scatter-gather on the hot path."
+  followups:
+    - q: "How does the app find the right shard?"
+      a: "A routing layer or client library maps key to shard via a hash ring or a lookup table kept in a coordination store, cached by every app server."
+  related: [concept-consistent-hashing, pattern-scaling-writes]
+
+- id: concept-consistent-hashing
+  kind: concept
+  title: Consistent hashing
+  triggers:
+    - "If you add a cache server, how many keys move?"
+    - "What's consistent hashing?"
+    - "How do you add a node without moving all the data?"
+    - "Why not hash mod N?"
+    - "What are virtual nodes?"
+  answer:
+    - "In one line: nodes and keys go on the same hash ring, and each key belongs to the next node clockwise, so adding a node moves only the keys between it and its neighbour."
+    - "With hash mod N, changing N remaps almost every key; with a ring, about 1/N of them move."
+    - "Virtual nodes: each physical node owns many points on the ring, which evens out load and spreads a failed node's keys over everyone."
+    - "Used by Cassandra and DynamoDB partitioning, and by cache clients choosing a server."
+  related: [concept-sharding]
+
+- id: concept-cap
+  kind: concept
+  title: CAP and consistency
+  triggers:
+    - "Consistency or availability?"
+    - "What does CAP mean for this design?"
+    - "Is eventual consistency okay here?"
+    - "Strong versus eventual consistency?"
+  answer:
+    - "In one line: when the network splits, you choose between refusing requests to stay consistent or answering with possibly stale data; I choose per feature, not per system."
+    - "Money, inventory and bookings: consistency, so a stale answer can't sell the same thing twice."
+    - "Feeds, likes, view counts, availability displays: availability, a few seconds stale is fine."
+    - "Day to day the bigger trade-off is latency versus consistency (PACELC): synchronous replication is safer and slower."
+  followups:
+    - q: "Read-your-writes?"
+      a: "After a user writes, route their reads to the primary for a few seconds, or carry a version and read from a replica that has caught up to it."
+  related: [concept-replication]
+
+- id: concept-replication
+  kind: concept
+  title: Replication
+  triggers:
+    - "A user updates something and then doesn't see their own change."
+    - "How do read replicas work?"
+    - "What's replication lag?"
+    - "Synchronous or asynchronous replication?"
+    - "What happens when the primary fails?"
+  answer:
+    - "In one line: the primary streams its write log to replicas, which serve reads and can take over if the primary dies."
+    - "Async replication is fast but replicas lag, usually milliseconds, and a failover can lose the last writes; synchronous waits for a standby and loses nothing."
+    - "Failover: health checks detect the dead primary, a replica is promoted, and clients reconnect to the new one."
+    - "Multi-leader or leaderless setups accept writes in several places and must resolve conflicts, which I avoid unless I need multi-region writes."
+  related: [concept-cap, pattern-scaling-reads, tech-postgres]
+
+- id: concept-indexing
+  kind: concept
+  title: Database indexing
+  triggers:
+    - "What indexes would you add?"
+    - "Why is this query slow?"
+    - "How does a B-tree index work?"
+    - "Composite index column order?"
+  answer:
+    - "In one line: an index is a sorted structure on columns so a lookup is a tree search instead of a scan; every index makes writes a bit slower."
+    - "B-tree for equality and ranges; a composite index on (a, b) serves queries on a, or a and b, not b alone, so put the equality column first."
+    - "A covering index includes every column the query needs, so the table isn't touched."
+    - "Special cases: inverted indexes for text, geospatial indexes (geohash, R-tree, PostGIS) for 'near me'."
+  related: [tech-postgres, concept-geospatial]
+
+- id: concept-transactions
+  kind: concept
+  title: Transactions and isolation
+  triggers:
+    - "What's ACID?"
+    - "What isolation level?"
+    - "What's a lost update?"
+    - "Optimistic or pessimistic locking?"
+  answer:
+    - "In one line: a transaction makes several changes all-or-nothing; the isolation level decides which concurrent anomalies you're protected from."
+    - "Read Committed stops dirty reads but allows lost updates if you read then write; fix with SELECT ... FOR UPDATE, a conditional update, or Serializable."
+    - "Pessimistic locks block others and suit hot rows; optimistic version checks suit rare conflicts and retry on failure."
+    - "Keep transactions short and lock rows in a consistent order to avoid deadlocks."
+  related: [pattern-contention, tech-postgres]
+
+- id: concept-load-balancers
+  kind: concept
+  title: Load balancers (L4 and L7)
+  triggers:
+    - "L4 or L7 load balancer?"
+    - "Why two load balancers?"
+    - "How do you load balance WebSockets?"
+    - "What load balancing algorithm?"
+  answer:
+    - "In one line: L4 spreads TCP connections without reading them; L7 understands HTTP, so it can route by path, retry, and apply policy."
+    - "L4 (AWS NLB) is cheapest for long-lived connections like WebSockets; L7 (Envoy, HAProxy, NGINX, ALB) for HTTP APIs."
+    - "WebSockets work through all of them: L7 proxies handle the HTTP Upgrade, then pass the socket through."
+    - "Two in a row only if each does something: an L4 at the edge for TCP and TLS, an L7 behind it for routing. Otherwise one is enough."
+    - "Algorithms: round robin, least connections for uneven request cost, consistent hashing when a key should stick to one backend."
+  never_say:
+    - "WebSockets only work through Envoy (HAProxy, NGINX and ALB all support them)"
+  related: [pattern-real-time-updates, tech-api-gateway]
+
+- id: concept-data-modeling
+  kind: concept
+  title: Data modelling
+  triggers:
+    - "What are the core entities?"
+    - "Walk me through the data model."
+    - "SQL or NoSQL for this?"
+    - "Would you normalise or denormalise?"
+  answer:
+    - "In one line: start from the entities and the access patterns, pick the store that serves the main access pattern, and denormalise only where a hot read needs it."
+    - "Name the entities first, the nouns of the problem, and the relationships; then list the queries that matter with their rates."
+    - "Relational when you need transactions and flexible queries; key-value or wide-column when one access pattern dominates at huge scale."
+    - "Keys: time-sortable ids (Snowflake, ULID) when order matters; natural idempotency keys where retries happen."
+  related: [tech-postgres, tech-dynamodb, tech-cassandra]
+
+- id: concept-api-design
+  kind: concept
+  title: API design
+  triggers:
+    - "What does the API look like?"
+    - "REST, gRPC or GraphQL?"
+    - "How do you paginate?"
+    - "How do you make the API idempotent?"
+  answer:
+    - "In one line: REST for public resources, gRPC between services, WebSockets or SSE for pushes; each endpoint maps to a functional requirement."
+    - "Resources are the core entities: GET /items, POST /orders; the user comes from the auth token, never the body."
+    - "Cursor pagination (after this id) instead of offsets, so pages stay stable as data changes."
+    - "Writes that may be retried take an Idempotency-Key; the server stores it with the result and returns that on a retry."
+  related: [concept-data-modeling]
+
+- id: concept-geospatial
+  kind: concept
+  title: Proximity search (near me)
+  triggers:
+    - "How do you find nearby stores?"
+    - "How would you do a 'near me' query?"
+    - "Geohash or quadtree?"
+    - "How do you find drivers near a rider?"
+  answer:
+    - "In one line: index locations by a spatial key (geohash, S2 or H3 cells, or PostGIS) so 'near me' is a lookup of a few nearby cells, not a scan."
+    - "Geohash: nearby points share a prefix; query the user's cell and its 8 neighbours, then filter by exact distance."
+    - "Static places (stores, warehouses): PostGIS or a precomputed cell-to-places table. Moving things (drivers): an in-memory index updated every few seconds, like Redis GEO."
+    - "Distance isn't drive time: for delivery promises, precompute drive-time areas per site and refresh them with traffic."
+  related: [concept-indexing, local-delivery]
+
+- id: concept-numbers
+  kind: concept
+  title: Numbers to know
+  triggers:
+    - "How many requests per second is ten million a day?"
+    - "What's the QPS for that?"
+    - "How many servers would you need?"
+    - "Can one database handle this?"
+    - "How much storage is that?"
+    - "Back of the envelope?"
+  answer:
+    - "In one line: a day is about 100,000 seconds, so 10 million a day is about 100 a second; size for peak at 2 to 5 times average."
+    - "Memory read: nanoseconds; same-datacentre round trip: about half a millisecond; SSD read: about 100 microseconds; cross-region: 50 to 150 ms."
+    - "Redis: about 100k ops/s per node. Postgres: thousands of writes/s per primary. A stateless service pod: around a thousand requests a second."
+    - "Kafka: hundreds of MB/s per broker. A WebSocket box: tens of thousands of connections."
+  related: [pattern-scaling-reads, pattern-scaling-writes]

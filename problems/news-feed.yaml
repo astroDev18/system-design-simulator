@@ -1,0 +1,119 @@
+id: news-feed
+title: News feed
+difficulty: medium
+tags: [fan-out, caching, ranking]
+prompt: Design the home feed for a social app where users follow others and see recent posts from the people they follow.
+requirements:
+  functional:
+    - Users publish posts (text, optional media).
+    - Users see a feed of recent posts from people they follow, newest first (ranking as an extension).
+  non_functional:
+    - Feed loads in under 200 ms.
+    - Read-heavy; a post may take a few seconds to show up in followers' feeds (eventual consistency is fine).
+    - Handles celebrity accounts with millions of followers.
+  out_of_scope:
+    - Ads, comments and search.
+estimates:
+  - { label: Users, value: "200M daily active users" }
+  - { label: Reads, value: "~10 feed loads per user per day ≈ 2B/day ≈ 23k/s, ~70k/s peak" }
+  - { label: Writes, value: "~1 post per user per day ≈ 200M/day ≈ 2.3k/s" }
+  - { label: Fan-out, value: "avg 200 followers → ~460k feed inserts/s if pushed to every follower" }
+api:
+  - "POST /posts {text, media_ids} → {post_id}"
+  - "GET /feed?cursor=… → {posts[], next_cursor}  (cursor pagination, not offsets)"
+  - "POST /follow/{user_id}"
+data_model:
+  - "posts: post_id (time-sortable, e.g. Snowflake), author_id, text, media_url, created_at"
+  - "follows: follower_id, followee_id (indexed both ways)"
+  - "feed cache: per user, a list of the latest ~500 post_ids (Redis sorted set)"
+steps:
+  - phase: requirements
+    title: Scope the feed
+    say: Confirm the two flows, posting and reading the feed, and whether it's chronological or ranked. Say up front that a few seconds of delay before followers see a post is acceptable, because that unlocks precomputing feeds.
+    points: [Post + read feed, Chronological first, Eventual consistency is fine]
+  - phase: estimation
+    title: Reads dominate, fan-out explodes
+    say: Two hundred million daily users loading the feed ten times a day is about twenty-three thousand reads a second. Posts are ten times rarer. But if every post is copied to two hundred followers, that's nearly half a million inserts a second. The fan-out cost is the core of this problem.
+    points: ["~23k feed reads/s", "~2.3k posts/s", "Fan-out × followers"]
+  - phase: api
+    title: Cursor pagination
+    say: Post, follow and get feed. The feed uses a cursor, the last post id seen, rather than page offsets, so new posts arriving don't shift pages around.
+    points: [GET /feed with a cursor, Time-sortable IDs]
+  - phase: data_model
+    title: Posts, follows, feed cache
+    say: Posts and the follow graph live in durable storage. Each user's feed is a precomputed list of post ids in Redis, trimmed to a few hundred, and the posts themselves are fetched by id, usually from a cache.
+    points: [Posts table, Follow graph, Feed = list of ids in Redis]
+  - phase: high_level
+    title: Fan-out on write
+    say: When someone posts, the post service saves it and drops an event on a queue. Fan-out workers look up the followers and push the post id into each follower's feed list. Reading the feed is then one Redis read plus a batch fetch of posts.
+    points: [Write post → queue, Workers fan out to feed caches, Read = one cache lookup]
+    reveal: [users, lb, feed_api, post_svc, feed_cache, posts_db, graph_db, fanout_q, fanout_workers]
+  - phase: deep_dive
+    title: Celebrities
+    say: The classic deep dive is the celebrity with ten million followers. Pushing to ten million lists per post is too slow. The hybrid answer is to fan out on write for normal users, and for celebrities fan out on read, merging their recent posts into the feed when it's loaded.
+    points: [Push for most users, Pull for celebrities, Merge at read time]
+  - phase: tradeoffs
+    title: Wrap up
+    say: Name the trade-offs. Push makes reads cheap and writes expensive. Pull is the reverse. Inactive users don't need precomputed feeds. And ranking can be layered on top by scoring the candidate post ids.
+    points: [Push vs pull, Skip inactive users, Ranking as a layer]
+deep_dives:
+  - id: celebrity
+    title: Celebrity fan-out
+    question: A celebrity with 30 million followers posts. What happens?
+    answer: With pure fan-out on write we'd do thirty million inserts for one post, which backs up the queue for everyone. So I'd go hybrid. Accounts above a follower threshold aren't fanned out. When a user loads their feed, we take their precomputed list and merge in recent posts from the few celebrities they follow, which is a cheap read.
+    points: [Threshold on follower count, Merge celebrity posts at read time, Queue stays healthy]
+    try: Cut the fan-out workers to 2 replicas and watch the backlog grow.
+  - id: storage
+    title: Feed storage
+    question: Where does each user's feed live and how big is it?
+    answer: A Redis sorted set per active user, holding only post ids scored by time, trimmed to around five hundred. That's a few kilobytes a user, so two hundred million users is under a terabyte across a Redis cluster. For inactive users we don't keep one; we rebuild it on login.
+    points: [IDs only, Trim to ~500, Rebuild for inactive users]
+  - id: pagination
+    title: Pagination
+    question: How does paging work while new posts keep arriving?
+    answer: Cursor-based. The client sends the id of the last post it saw and we return the next older ones. Because ids are time-sortable, that's a range query on the sorted set, and new posts at the top don't shift what's on page two.
+    points: [Cursor = last post id, Time-sortable ids]
+rubric:
+  requirements: [Chronological vs ranked clarified, States eventual consistency is acceptable]
+  estimation: [Read and write rates, Calls out fan-out multiplication]
+  api: [Feed endpoint with cursor pagination]
+  data_model: [Posts and follow graph, Precomputed feed of ids]
+  high_level: [Async fan-out via a queue, Feed read is a cache lookup]
+  deep_dive: [Hybrid push/pull for celebrities, Feed storage sizing]
+  tradeoffs: [Push vs pull costs, Inactive users, Ranking layer]
+pitfalls:
+  - Building the feed with a giant join at read time and never mentioning precomputation.
+  - Forgetting celebrity accounts.
+  - Offset pagination.
+reference:
+  blocks:
+    - ["users", "client", 0, 180, {"label": "Users", "rps": 25000, "readRatio": 0.9}]
+    - ["lb", "load_balancer", 260, 180, {"label": "API LB (L7)", "tech": "Envoy", "note": "Routes GET /feed and POST /posts to different services"}]
+    - ["feed_api", "service", 520, 60, {"label": "Feed API", "tech": "Go service", "note": "Reads the precomputed feed, hydrates posts", "replicas": 36}]
+    - ["post_svc", "service", 520, 300, {"label": "Post service", "tech": "Go service", "note": "Stores the post, emits post_created", "replicas": 6}]
+    - ["feed_cache", "cache", 780, 40, {"label": "Feed cache", "tech": "Redis sorted sets, per user", "note": "Latest ~500 post_ids per user", "replicas": 6, "hitRate": 0.95}]
+    - ["posts_db", "database", 780, 180, {"label": "Posts DB", "tech": "Postgres, sharded by author_id", "note": "Source of truth for posts", "replicas": 3, "capacity": 10000}]
+    - ["fanout_q", "queue", 780, 320, {"label": "post_created", "tech": "Kafka", "note": "One event per new post"}]
+    - ["fanout_workers", "worker", 1040, 320, {"label": "Fan-out workers", "tech": "Go consumer group", "note": "Push post_id into each follower's feed", "replicas": 8, "capacity": 500}]
+    - ["graph_db", "database", 1040, 480, {"label": "Follow graph", "tech": "Postgres, follows indexed both ways", "note": "Who follows whom", "replicas": 2, "capacity": 10000}]
+  arrows:
+    - ["users", "lb", "HTTPS GET /feed, POST /posts"]
+    - ["lb", "feed_api", "reads", "GET /feed"]
+    - ["lb", "post_svc", "writes", "POST /posts"]
+    - ["feed_api", "feed_cache", "ZREVRANGE feed:{user}"]
+    - ["feed_api", "posts_db", "miss: recent posts of followees"]
+    - ["post_svc", "posts_db", "INSERT post"]
+    - ["post_svc", "fanout_q", "publish post_created"]
+    - ["fanout_q", "fanout_workers", "consumer group"]
+    - ["fanout_workers", "graph_db", "read followers (paged)"]
+    - ["fanout_workers", "feed_cache", "ZADD post_id to each follower"]
+# How to defend each block when the interviewer points at it.
+defend:
+  lb: {"why": "One HTTP entry point that routes reads and writes to separate services by path, so a write spike can't slow feed reads.", "alternatives": ["AWS ALB or an API gateway; same job."], "questions": [{"q": "Why separate read and write services?", "a": "Reads are 90% of traffic and scale on cache; writes trigger fan-out. Separate pools scale and deploy independently."}]}
+  feed_api: {"why": "Serves the home feed: reads the user's precomputed list of post_ids from Redis, then hydrates post bodies (batched, cached).", "alternatives": ["Pure fan-out on read: no precompute, but every feed load queries all followees."], "questions": [{"q": "Celebrities with 50M followers?", "a": "Hybrid. Don't fan out their posts; at read time merge their latest posts into the precomputed feed. Fan-out on write for normal users, on read for celebrities."}]}
+  post_svc: {"why": "Writes the post and emits one event; it doesn't fan out itself, so posting stays fast regardless of follower count.", "alternatives": [], "questions": [{"q": "Why not fan out synchronously?", "a": "A user with a million followers would make the POST take minutes. The queue makes it async and retryable."}]}
+  feed_cache: {"why": "Precomputed feeds as Redis sorted sets keyed by user, scored by time, trimmed to ~500 entries. Reading a feed is one ZREVRANGE.", "alternatives": ["Cassandra table per user feed: durable and cheaper per GB, slower than memory."], "questions": [{"q": "Inactive users?", "a": "Don't build feeds for users inactive for weeks; rebuild on next login from the follow graph. Saves most of the memory."}, {"q": "Redis loses a node?", "a": "Feeds are derived data. Rebuild on demand by pulling recent posts from followees."}]}
+  posts_db: {"why": "The source of truth for posts, sharded by author so a user's own posts are one shard; post ids are time-sortable (Snowflake) for ordering.", "alternatives": ["Cassandra/Dynamo for higher write volume."], "questions": [{"q": "Why time-sortable ids?", "a": "Feeds sort by time; Snowflake ids sort by creation time without a separate index and without a central counter."}]}
+  fanout_q: {"why": "Buffers new-post events so fan-out runs at its own pace and survives worker crashes.", "alternatives": ["SQS: fine; Kafka gives replay if a fan-out bug needs re-running."], "questions": [{"q": "Back-pressure during a viral moment?", "a": "The queue grows and feeds lag a few seconds; posting still succeeds. Scale workers on lag."}]}
+  fanout_workers: {"why": "For each new post, page through the author's followers and push the post_id into each follower's feed.", "alternatives": [], "questions": [{"q": "A worker dies halfway through a big fan-out?", "a": "Track progress per post (follower page cursor) and resume; ZADD is idempotent, so redoing a page is harmless."}]}
+  graph_db: {"why": "Follows, indexed both ways (followers of X, followees of Y). Read heavily by fan-out, written rarely.", "alternatives": ["A graph DB isn't needed: the queries are one hop."], "questions": [{"q": "Why both indexes?", "a": "Fan-out needs 'who follows the author'; the profile page needs 'who does this user follow'."}]}

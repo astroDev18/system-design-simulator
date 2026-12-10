@@ -1,0 +1,217 @@
+# Key technologies: what each is for, the numbers, and the questions that follow naming it.
+
+- id: tech-redis
+  kind: tech
+  title: Redis
+  triggers:
+    - "Why Redis?"
+    - "What would you use for the cache?"
+    - "What data structures does Redis give you?"
+    - "Is Redis durable?"
+    - "Redis versus Memcached?"
+  answer:
+    - "In one line: an in-memory data store with real data structures, used for caching, counters, rate limits, leaderboards, locks with TTLs and pub/sub."
+    - "Structures: strings for cache entries, hashes for objects, sorted sets for leaderboards and feeds, sets for membership, streams for lightweight queues."
+    - "Single-threaded per shard, so each command is atomic; Lua scripts make several steps atomic, which is how rate limiters are built."
+    - "Scale with Redis Cluster: keys hash to 16,384 slots spread over primaries, each with a replica."
+    - "Durability is optional (RDB snapshots, AOF), so I treat it as a cache or derived data unless I've configured otherwise."
+  followups:
+    - q: "Redis versus Memcached?"
+      a: "Memcached is a plain multi-threaded key-value cache. I pick Redis for the data structures, replication and TTL-based patterns; Memcached only for a huge simple cache."
+    - q: "What happens when a Redis primary dies?"
+      a: "Its replica is promoted (Cluster or Sentinel). Writes acknowledged just before the crash can be lost, since replication is async, which is why it isn't the source of truth for money."
+  numbers:
+    - "~100k ops/s per node, sub-millisecond"
+    - "Memory-bound: tens of GB per node"
+  related: [pattern-scaling-reads, concept-caching]
+
+- id: tech-kafka
+  kind: tech
+  title: Kafka
+  triggers:
+    - "Why Kafka?"
+    - "Kafka versus SQS or RabbitMQ?"
+    - "How does Kafka keep ordering?"
+    - "What's a partition and a consumer group?"
+    - "Isn't Kafka overkill?"
+  answer:
+    - "In one line: a durable, partitioned, replayable log; producers append, and each consumer group reads at its own offset."
+    - "Ordering is per partition, so key by the entity whose order matters (market_id, user_id)."
+    - "A consumer group splits partitions among its consumers; parallelism is capped at the partition count."
+    - "Several independent consumers can read the same topic, and you can replay from an offset after a bug, which a work queue can't do."
+    - "For a simple single-consumer job queue, SQS is less to run."
+  followups:
+    - q: "Exactly once?"
+      a: "Kafka has idempotent producers and transactions within Kafka, but end to end I design for at least once and make consumers idempotent with a dedupe key."
+    - q: "How many partitions?"
+      a: "Enough for peak consumer parallelism with headroom, since adding partitions later re-maps keys. Tens to low hundreds per topic is typical."
+    - q: "Consumer lag grows?"
+      a: "Add consumers up to the partition count, speed up per-message work or batch it, and alert on lag per partition to catch one hot key."
+  numbers:
+    - "Hundreds of MB/s per broker; millions of messages/s per cluster"
+  related: [pattern-scaling-writes, pattern-real-time-updates, tech-flink]
+
+- id: tech-postgres
+  kind: tech
+  title: PostgreSQL
+  triggers:
+    - "Why Postgres?"
+    - "SQL or NoSQL?"
+    - "How far can one Postgres go?"
+    - "How do you scale Postgres?"
+    - "What isolation level would you use?"
+  answer:
+    - "In one line: my default when data is relational or needs transactions: constraints, row locks, joins, and it goes further than people expect."
+    - "Scale reads with replicas and caching; scale writes by partitioning tables and, past one primary, sharding by a key (or Citus)."
+    - "Isolation: Read Committed by default; Serializable or SELECT ... FOR UPDATE where a read-then-write must not race."
+    - "Indexes: B-tree by default, GIN for JSONB and full text, and PostGIS for geospatial."
+    - "High availability: a synchronous standby when losing a committed write isn't acceptable."
+  followups:
+    - q: "When would you not pick Postgres?"
+      a: "Huge write volume with simple key access (Cassandra, DynamoDB), full-text search at scale (Elasticsearch), or analytics over billions of rows (a warehouse)."
+    - q: "Connection limits?"
+      a: "Each connection is a process, so put PgBouncer in front in transaction mode and keep app pools small."
+  numbers:
+    - "One well-sized primary: thousands of writes/s, tens of thousands of reads/s, terabytes of data"
+  related: [pattern-contention, concept-indexing, concept-replication]
+
+- id: tech-dynamodb
+  kind: tech
+  title: DynamoDB
+  triggers:
+    - "Why DynamoDB?"
+    - "How do you model this in DynamoDB?"
+    - "What indexes does DynamoDB have?"
+    - "Can DynamoDB do transactions?"
+    - "What's a hot partition in Dynamo?"
+  answer:
+    - "In one line: a managed key-value and document store that scales almost without limit if you design around your access patterns up front."
+    - "Every item has a partition key, and optionally a sort key for range queries within a partition."
+    - "Secondary indexes: a global secondary index has its own partition key (eventually consistent); a local one shares the partition key with a different sort key."
+    - "Conditional writes (put only if not exists, update if version = n) handle most concurrency; transactions cover up to 100 items."
+    - "Streams give change data capture into Lambda or Kafka."
+  followups:
+    - q: "Hot partition?"
+      a: "Throughput is per partition, so a popular key throttles. Spread it with a suffix (key#0..N) or cache reads in front (DAX)."
+    - q: "Why not just use it for everything?"
+      a: "Ad-hoc queries and joins are painful, and new access patterns can mean new indexes or a remodel. For relational data with changing queries, Postgres."
+  related: [tech-cassandra, tech-postgres, concept-data-modeling]
+
+- id: tech-cassandra
+  kind: tech
+  title: Cassandra
+  triggers:
+    - "Why Cassandra?"
+    - "How does Cassandra handle writes so fast?"
+    - "What's a partition key versus clustering key?"
+    - "How would you store chat messages?"
+    - "What consistency level would you use?"
+  answer:
+    - "In one line: a wide-column store for very high write volume where you know the queries: data is laid out per partition, sorted by clustering key."
+    - "Writes go to a commit log and an in-memory table, flushed to immutable SSTables, which is why writes are cheap."
+    - "Design tables per query: partition key picks the node, clustering columns sort rows inside it, so 'latest 50 messages in a chat' is one partition read."
+    - "Tunable consistency: QUORUM reads plus QUORUM writes give read-your-writes; ONE is faster and weaker."
+    - "No joins and no multi-partition transactions; lightweight transactions exist but are slow."
+  followups:
+    - q: "A partition grows forever?"
+      a: "Bucket the partition key by time, like (chat_id, month), so partitions stay bounded and recent data stays together."
+    - q: "Deletes?"
+      a: "They write tombstones, and lots of them slow reads until compaction; TTLs on time-series data are better than mass deletes."
+  related: [pattern-scaling-writes, tech-dynamodb, chat]
+
+- id: tech-elasticsearch
+  kind: tech
+  title: Elasticsearch
+  triggers:
+    - "How would you implement search?"
+    - "Why Elasticsearch?"
+    - "How do you keep the search index in sync with the database?"
+    - "Full-text search over posts?"
+    - "Can you use Elasticsearch as the primary database?"
+  answer:
+    - "In one line: a search index built on inverted indexes for full text, filters and aggregations, fed from the source-of-truth database."
+    - "Documents are split into shards with replicas; queries fan out to shards and merge."
+    - "Keep it in sync with change data capture: Postgres to Debezium to Kafka to an indexer, so the index follows the database within seconds."
+    - "Near real time: new documents are searchable after a refresh, about a second."
+    - "Not the source of truth: no transactions, and mappings are hard to change without reindexing."
+  followups:
+    - q: "Reindexing with a new mapping?"
+      a: "Build a new index alongside, backfill it, replay changes since the start, then switch an alias atomically."
+    - q: "Search ranking?"
+      a: "BM25 text relevance by default, boosted by fields like recency or popularity with function scores."
+  related: [concept-indexing, tech-kafka]
+
+- id: tech-flink
+  kind: tech
+  title: Flink (stream processing)
+  triggers:
+    - "How would you aggregate clicks in real time?"
+    - "How do you compute counts over a sliding window?"
+    - "Why Flink?"
+    - "Batch or stream processing?"
+    - "How do you handle late events?"
+  answer:
+    - "In one line: a stream processor that keeps state per key and computes windows over event streams with exactly-once state, usually reading and writing Kafka."
+    - "Windows: tumbling (every minute), sliding (last 5 minutes every 10 seconds), session (until a gap)."
+    - "Event time with watermarks: windows close when the watermark passes, and late events within an allowed lateness update the result."
+    - "State is checkpointed, so a crash restores state and Kafka offsets together."
+    - "For simpler needs, Kafka Streams inside a service, or periodic batch jobs if minutes of delay are fine."
+  followups:
+    - q: "Do you also need batch?"
+      a: "Often a daily batch recomputes from raw events as the source of truth for billing, and the stream gives fast approximate numbers. Reconcile the two."
+  related: [tech-kafka, pattern-scaling-writes]
+
+- id: tech-zookeeper
+  kind: tech
+  title: ZooKeeper / etcd (coordination)
+  triggers:
+    - "How do you elect a leader?"
+    - "Where do you keep cluster config?"
+    - "How do services know which node owns which shard?"
+    - "What's ZooKeeper for?"
+  answer:
+    - "In one line: a small, strongly consistent store for coordination: leader election, membership, config and shard ownership, not for application data."
+    - "Consensus (ZAB for ZooKeeper, Raft for etcd) keeps a majority in agreement, so a 3 or 5 node ensemble survives 1 or 2 failures."
+    - "Ephemeral nodes disappear when a client's session dies, which is how membership and leader election work."
+    - "Watches notify clients when a key changes, so routers learn new shard maps quickly."
+    - "Kubernetes runs on etcd; newer Kafka replaced ZooKeeper with its own Raft (KRaft)."
+  followups:
+    - q: "Two leaders at once?"
+      a: "Use fencing tokens: each new leader gets a higher number, and storage rejects writes with an older token."
+  related: [concept-consistent-hashing]
+
+- id: tech-temporal
+  kind: tech
+  title: Temporal (durable workflows)
+  triggers:
+    - "How would you orchestrate the order flow?"
+    - "Temporal or Step Functions?"
+    - "How do you make a workflow survive a crash?"
+    - "What's a durable execution engine?"
+  answer:
+    - "In one line: you write the workflow as normal code, and the engine records each step's result so a crash replays to where it was and carries on."
+    - "Activities are the side effects (charge, reserve), with retry policies and timeouts; the workflow code itself must be deterministic."
+    - "Good for sagas, long waits (wait 3 days for a signal), and anything with many steps and retries."
+    - "Step Functions is the AWS-managed equivalent with a JSON state machine; a database table plus a poller works for simple cases."
+  followups:
+    - q: "Why not just a queue and workers?"
+      a: "For one step, a queue is enough. With five steps, compensations and timers, you end up rebuilding a workflow engine badly."
+  related: [pattern-multi-step, pattern-long-running-tasks]
+
+- id: tech-api-gateway
+  kind: tech
+  title: API gateway
+  triggers:
+    - "What does the API gateway do?"
+    - "Do you need an API gateway?"
+    - "Where do you do authentication and rate limiting?"
+    - "API gateway versus load balancer?"
+  answer:
+    - "In one line: the front door for HTTP APIs: authentication, rate limits, routing to services, request validation and TLS, so services don't each reimplement them."
+    - "Products: Envoy, Kong, AWS API Gateway, NGINX."
+    - "A load balancer only spreads traffic across copies of one thing; a gateway routes by path or header to different services and applies policy."
+    - "Keep it thin: no business logic, or every team's change ships through it."
+  followups:
+    - q: "Isn't it a single point of failure?"
+      a: "It runs as many stateless replicas behind an L4 load balancer across zones, like any other service."
+  related: [concept-load-balancers, rate-limiter]

@@ -1,0 +1,143 @@
+id: leetcode
+title: "Online coding judge (LeetCode)"
+difficulty: medium
+tags: ["isolation", "queues"]
+names: ["leetcode", "hackerrank", "codeforces", "online judge"]
+keywords: ["code", "submissions", "submit", "judge", "problems", "contest", "leaderboard", "test cases", "run code", "sandbox"]
+prompt: "Design a site where users solve coding problems: they submit code, it runs against test cases securely, they see the result, and contests have a live leaderboard."
+patterns: ["pattern-long-running-tasks", "tech-redis", "pattern-real-time-updates"]
+core_entities:
+  - "Problem: statement, test cases, limits"
+  - "Submission: user, problem, language, code, status, result"
+  - "Contest: problems, start/end"
+  - "Leaderboard entry: user, score, finish time"
+requirements:
+  functional:
+    - "View problems."
+    - "Submit code in several languages and get a verdict."
+    - "Contests with a live leaderboard."
+  non_functional:
+    - "User code is untrusted: it must never escape its sandbox."
+    - "Verdicts in a few seconds."
+    - "Contests spike: tens of thousands submit at the start and end."
+    - "Leaderboard updates within seconds."
+  out_of_scope:
+    - "Discussion forums, authoring tools, plagiarism detection (mention)."
+estimates:
+  - { label: "Submissions", value: "~100k contest users, peak ~10k submissions/min ≈ 170/s" }
+  - { label: "Runtime", value: "Each run ~1–5 s of CPU → hundreds of concurrent sandboxes at peak" }
+  - { label: "Leaderboard", value: "100k entries in a sorted set: trivial for Redis" }
+api:
+  - "GET /problems/{id}"
+  - "POST /submissions {problem_id, language, code} → submission_id"
+  - "GET /submissions/{id} → status, verdict (poll or SSE)"
+  - "GET /contests/{id}/leaderboard?page"
+data_model:
+  - "problems: id, statement, time_limit, memory_limit, tests_key (S3)"
+  - "submissions: id, user_id, problem_id, language, code_key, status, verdict, runtime_ms"
+  - "leaderboard (Redis): contest:{id} → sorted set user → score with time tie-break"
+steps:
+  - phase: requirements
+    title: "Submit, judge, rank"
+    say: "View problems, submit code and get a verdict, and run contests with a live leaderboard. The constraint that dominates is that user code is hostile: it has to run in a locked-down sandbox. Contests add sharp spikes."
+    points: ["Submit / verdict / leaderboard", "Untrusted code", "Contest spikes"]
+  - phase: estimation
+    title: "CPU, not storage"
+    say: "At contest peak maybe a hundred and seventy submissions a second, each needing a few seconds of CPU in a sandbox, so hundreds of concurrent sandboxes. The leaderboard is small. The design is about queuing and isolating compute."
+    points: ["~170 submissions/s peak", "Hundreds of sandboxes", "Small leaderboard"]
+  - phase: api
+    title: "Async submit"
+    say: "Submitting returns an id immediately; the verdict comes later, by polling or a server-sent event. That keeps the web tier fast no matter how backed up the judges are."
+    points: ["Submit returns id", "Poll or SSE for verdict", "Paged leaderboard"]
+  - phase: data_model
+    title: "Submissions with a status"
+    say: "Problems with their limits and test cases in S3. Submissions with a status that moves from queued to running to a verdict. The contest leaderboard is a Redis sorted set."
+    points: ["Status state machine", "Tests in S3", "Redis sorted set leaderboard"]
+  - phase: high_level
+    title: "Queue in front of sandboxed judges"
+    say: "The submission service stores the code and enqueues a job on a queue. Judge workers pull jobs, run the code in isolated containers against the tests, write the verdict, and update the leaderboard in Redis. Clients poll or listen for the result."
+    points: ["Submission → queue", "Judge workers in sandboxes", "Verdict + leaderboard update"]
+    reveal: [users, lb, api, cache, db, code_store, jobs, judges]
+  - phase: deep_dive
+    title: "Sandboxing, spikes and the leaderboard"
+    say: "Deep dives: running untrusted code safely, surviving contest spikes, and the live leaderboard."
+    points: ["gVisor/Firecracker sandbox", "Queue + autoscale", "Sorted set"]
+  - phase: tradeoffs
+    title: "Wrap up"
+    say: "Async judging means a few seconds of waiting but a stable site. Strong sandboxing costs some startup time. And the leaderboard in Redis is fast but needs persistence or a rebuild path."
+    points: ["Async for stability", "Isolation vs startup", "Rebuildable leaderboard"]
+deep_dives:
+  - id: sandbox
+    title: "Running untrusted code safely"
+    question: "Someone submits code that tries to read your files, open network connections, or fork-bomb. How do you contain it?"
+    asks: ["How do you run user code securely?", "How do you isolate submissions?", "What's in the sandbox?"]
+    answer: "Each run goes in a fresh, locked-down sandbox: a container under gVisor or a Firecracker microVM, with no network, a read-only filesystem except a scratch directory, a non-root user, seccomp filters, and cgroup limits on CPU, memory, processes and wall time. When it finishes or hits a limit, it's killed and thrown away, so nothing carries over between submissions."
+    points: ["gVisor or Firecracker", "No network, read-only FS", "cgroup CPU/memory/pids/time limits", "Fresh sandbox per run"]
+    options:
+      - { level: bad, idea: "Run it as a process on the judge host", why: "One malicious submission owns the machine." }
+      - { level: good, idea: "Plain Docker containers with limits", why: "Better, but containers share the kernel, so kernel exploits escape." }
+      - { level: great, idea: "Microvm or gVisor sandbox, no network, strict limits, discarded after each run", why: "Strong isolation with fast enough startup, and nothing persists." }
+  - id: contest-spike
+    title: "Contest-start spikes"
+    question: "Ten thousand people submit in the last minute of a contest. What happens?"
+    asks: ["How do you handle submission spikes?", "What if the judges can't keep up?"]
+    answer: "Submissions go onto a queue, so the website accepts them instantly whatever the backlog. The judge fleet autoscales on queue depth, with warm pools before scheduled contests since we know when they start. Contest submissions get a priority queue over practice. Fairness comes from timestamps taken at submit time, not at judging time."
+    points: ["Queue absorbs the burst", "Autoscale on depth + pre-warm", "Contest priority", "Score by submit time"]
+    options:
+      - { level: bad, idea: "Judge synchronously in the web request", why: "Requests time out and the site falls over." }
+      - { level: good, idea: "Queue with a fixed judge fleet", why: "Stable, but verdicts take minutes at the spike." }
+      - { level: great, idea: "Queue, pre-warmed autoscaling judges, contest priority, submit-time scoring", why: "Stable site, fast verdicts, and fair results even if judging lags." }
+  - id: leaderboard
+    title: "Live contest leaderboard"
+    question: "How do you show a live leaderboard for a hundred thousand contestants?"
+    asks: ["How do you rank contestants?", "How do you get someone's rank quickly?"]
+    answer: "A Redis sorted set per contest, with a score that encodes problems solved and penalty time, for example solved times a big constant minus time. Each accepted verdict does a ZADD. Top pages are ZREVRANGE, and 'my rank' is ZREVRANK, both logarithmic. The final standings are also written to the database when the contest ends."
+    points: ["Sorted set per contest", "Encode tie-break in the score", "ZREVRANK for my rank", "Persist final standings"]
+    options:
+      - { level: bad, idea: "SQL ORDER BY score on every page view", why: "Sorts a hundred thousand rows on each refresh." }
+      - { level: good, idea: "Recompute the board every minute", why: "Cheap, but stale during the exciting part." }
+      - { level: great, idea: "Redis sorted set updated on each verdict", why: "Instant updates and logarithmic rank lookups." }
+rubric:
+  requirements: ["Submit / verdict / leaderboard", "Untrusted code", "Contest spikes"]
+  estimation: ["~170 submissions/s peak", "Hundreds of sandboxes", "Small leaderboard"]
+  api: ["Submit returns id", "Poll or SSE for verdict", "Paged leaderboard"]
+  data_model: ["Status state machine", "Tests in S3", "Redis sorted set leaderboard"]
+  high_level: ["Submission → queue", "Judge workers in sandboxes", "Verdict + leaderboard update"]
+  deep_dive: ["gVisor/Firecracker sandbox", "Queue + autoscale", "Sorted set"]
+  tradeoffs: ["Async for stability", "Isolation vs startup", "Rebuildable leaderboard"]
+pitfalls:
+  - "Running user code without strong isolation."
+  - "Judging synchronously inside the request."
+  - "Sorting the whole leaderboard in SQL on every view."
+levels:
+  mid: "Submissions queued and judged, results stored, a leaderboard."
+  senior: "Strong sandboxing with limits, queue plus autoscaling for spikes, Redis sorted set leaderboard."
+  staff: "Pre-warmed capacity for scheduled contests, per-language images, fairness and anti-cheating."
+reference:
+  blocks:
+    - ["users", "client", 0, 0, {"label": "Coders", "rps": 3000, "readRatio": 0.94}]
+    - ["lb", "load_balancer", 260, 0, {"label": "API LB (L7)", "tech": "AWS ALB"}]
+    - ["api","service",520,0,{"label":"Problem + submission service","tech":"Go service","note":"Problems, submit, verdict status","replicas":5}]
+    - ["cache", "cache", 780, 0, {"label": "Problems + leaderboard", "tech": "Redis (sorted sets)", "hitRate": 0.9}]
+    - ["db", "database", 1300, 0, {"label": "Submissions DB", "tech": "Postgres", "note": "Problems, submissions, verdicts"}]
+    - ["code_store", "object_storage", 780, 150, {"label": "Code + test cases", "tech": "S3"}]
+    - ["jobs", "queue", 780, 300, {"label": "judge-jobs", "tech": "SQS (contest + practice queues)"}]
+    - ["judges", "worker", 1040, 0, {"label": "Judge workers", "tech": "Firecracker microVMs, autoscaled", "note": "Run code against tests"}]
+  arrows:
+    - ["users", "lb", "HTTPS /problems, /submissions"]
+    - ["lb", "api", "/problems, /submissions, /leaderboard"]
+    - ["api", "cache", "GET problem, ZREVRANGE leaderboard"]
+    - ["api", "db", "insert submission, read verdict"]
+    - ["api", "code_store", "writes", "PUT submitted code"]
+    - ["api", "jobs", "writes", "enqueue judge job"]
+    - ["jobs", "judges", "pull jobs"]
+    - ["judges", "db", "write verdict"]
+# How to defend each block when the interviewer points at it.
+defend:
+  lb: {"why": "One entry for the web and API.", "alternatives": ["NGINX."], "questions": [{"q": "Do submissions run here?", "a": "No, the web tier only stores and enqueues; judges run code elsewhere."}]}
+  api: {"why": "Stores submissions, enqueues jobs, and serves verdicts and the leaderboard.", "alternatives": [], "questions": [{"q": "How does the client get the verdict?", "a": "It polls the submission every second or listens on server-sent events until the status is final."}]}
+  cache: {"why": "Problem statements and contest leaderboards are hot and small; sorted sets give ranks in log time.", "alternatives": [], "questions": [{"q": "Redis restarts mid-contest?", "a": "Rebuild the sorted set from accepted submissions in Postgres; enable AOF so it's rarely needed."}]}
+  db: {"why": "Submissions and verdicts are relational and need to be durable for history and disputes.", "alternatives": ["MySQL."], "questions": [{"q": "Does the write rate fit one primary?", "a": "A few hundred submissions a second, yes, comfortably."}]}
+  code_store: {"why": "Submitted code and large test cases are blobs; judges fetch tests from here and cache them locally.", "alternatives": [], "questions": [{"q": "Are test cases secret?", "a": "Yes, judges fetch them with credentials users never see; only sample tests are public."}]}
+  jobs: {"why": "Absorbs contest spikes so the site stays fast, with separate queues for contest and practice priority.", "alternatives": ["Kafka; RabbitMQ with priorities."], "questions": [{"q": "A judge crashes mid-run?", "a": "The visibility timeout expires and another judge re-runs it; runs are deterministic, so repeating is safe."}]}
+  judges: {"why": "Run each submission in a fresh, limited microVM and record the verdict.", "alternatives": ["gVisor containers on Kubernetes."], "questions": [{"q": "How do you keep startup fast?", "a": "Keep a pool of pre-booted sandboxes per language image and snapshot-restore them."}]}

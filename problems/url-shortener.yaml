@@ -1,0 +1,103 @@
+id: url-shortener
+title: URL shortener
+difficulty: easy
+tags: [read-heavy, caching, id-generation]
+prompt: Design a service like bit.ly that turns a long URL into a short link and redirects anyone who opens the short link.
+requirements:
+  functional:
+    - Create a short link for a long URL (optionally a custom alias and an expiry).
+    - Opening the short link redirects to the long URL.
+  non_functional:
+    - Redirects are fast (p99 under 50 ms) and highly available; they are the product.
+    - Short codes are unique and not guessable in sequence.
+    - Read-heavy, about 100 reads per write.
+  out_of_scope:
+    - User accounts and detailed analytics dashboards (mention click counting as an extension).
+estimates:
+  - { label: New links, value: "100M a month ≈ 40/s average, ~400/s peak" }
+  - { label: Redirects, value: "100:1 read/write ≈ 4k/s average, ~40k/s peak" }
+  - { label: Storage, value: "100M × 12 × 5 years = 6B links × ~500 B ≈ 3 TB" }
+  - { label: Code length, value: "base62, 7 chars = 62^7 ≈ 3.5 trillion codes; plenty" }
+api:
+  - "POST /links {long_url, alias?, expires_at?} → 201 {code, short_url}"
+  - "GET /{code} → 302 Location: long_url (404 if missing or expired)"
+data_model:
+  - "links: code (PK), long_url, created_at, expires_at, owner_id"
+  - Key-value access by code only, so a KV store (DynamoDB/Cassandra) or Postgres both work; KV scales writes and reads without sharding work.
+steps:
+  - phase: requirements
+    title: Pin down scope
+    say: Start by confirming what we're building. Two features, create and redirect. The redirect path is the product, so it has to be fast and always up. I'd also ask about custom aliases and expiry, and say analytics is out of scope unless they want it.
+    points: [Create + redirect, Redirect latency and availability matter most, "Ask: custom alias? expiry? analytics?"]
+  - phase: estimation
+    title: Size it
+    say: A hundred million new links a month is about forty writes a second. With a hundred to one read ratio that's four thousand redirects a second on average, maybe forty thousand at peak. Five years of links is six billion rows, around three terabytes. Small data, high read rate. That tells us caching is the main design lever.
+    points: ["40 writes/s, 4k–40k reads/s", "~3 TB over 5 years", "Read-heavy → cache"]
+  - phase: api
+    title: Two endpoints
+    say: POST to create a link, returning the code. GET on the code returns a redirect. I'd use 302 rather than 301, because browsers cache a 301 forever and we'd lose the ability to count clicks or change the target.
+    points: ["POST /links → code", "GET /{code} → 302", "302 not 301: keep control and click counts"]
+  - phase: data_model
+    title: One table keyed by code
+    say: One table, keyed by the short code, holding the long URL and expiry. Every access is a lookup by code, so a key-value store fits well and scales horizontally with no joins.
+    points: ["links(code PK, long_url, expires_at)", "Access by key only → KV store"]
+  - phase: high_level
+    title: The request path
+    say: Clients hit a load balancer, then a stateless link service. Redirects check a Redis cache first; a miss reads the store and fills the cache. Creating a link writes the store. Run it in the sandbox and you'll see the cache absorb most of the read load.
+    points: [Stateless service behind a load balancer, Cache-aside for redirects, KV store as source of truth]
+    reveal: [users, lb, api, cache, store]
+  - phase: deep_dive
+    title: Generating codes
+    say: The big deep dive is how to make unique codes. Hashing the URL and truncating can collide. A counter encoded in base62 never collides but is guessable and needs a coordinator. A common answer is to hand each server a block of IDs from a counter service, then encode them, so there's no per-request coordination.
+    points: ["Hash + truncate: collisions to handle", "Counter + base62: unique, but sequential", "ID ranges per server: no hot coordinator"]
+  - phase: tradeoffs
+    title: Wrap up
+    say: Close with what you'd watch and where it bends. Hot links can swamp one cache shard, so replicate hot keys. Click analytics go on a queue so redirects never wait. And expiry can be lazy, checked at read time, plus a cleanup job.
+    points: [Hot keys, Async click events, Lazy expiry + cleanup]
+deep_dives:
+  - id: codes
+    title: Unique short codes
+    question: How do you generate the short code so two links never collide?
+    answer: I'd avoid hashing because truncated hashes collide. Instead a counter service hands each app server a range of IDs, say a million at a time, and the server base62-encodes the next ID. No per-request coordination, no collisions, and if I don't want codes to be sequential I can shuffle the bits with a reversible permutation before encoding.
+    points: [Range allocation (e.g. ZooKeeper or a DB row), base62 encode, Optional bit shuffle so codes aren't enumerable]
+  - id: cache
+    title: Caching redirects
+    question: What happens to the database at 40k redirects a second?
+    answer: Most of it never reaches the database. Link popularity is extremely skewed, so a Redis cache with LRU eviction gets a hit rate well above ninety percent. On a miss the service reads the store and fills the cache. Links rarely change, so staleness is a non-issue; I'd invalidate on delete.
+    points: [Cache-aside, LRU, "Skewed popularity → high hit rate"]
+    try: Set the cache hit rate to 50% and push traffic ×5 to see the store become the bottleneck.
+  - id: redirect-code
+    title: 301 vs 302
+    question: Which HTTP redirect code would you return?
+    answer: 302. A 301 is permanent so browsers and proxies cache it and stop asking us, which is cheaper but loses click counting and the ability to change or expire the target. If load ever mattered more than analytics I'd revisit.
+    points: [301 cached by browsers, 302 keeps control]
+rubric:
+  requirements: [Separates create and redirect, Names redirect latency/availability as the priority, Asks about custom alias or expiry]
+  estimation: [Write and read rates with the read ratio, Storage over several years, Concludes caching matters]
+  api: [Create and redirect endpoints, Picks a redirect status code with a reason]
+  data_model: [Table keyed by code, Justifies store choice by access pattern]
+  high_level: [Stateless service behind a load balancer, Cache in front of the store, Source of truth named]
+  deep_dive: [A collision-free code scheme, How the cache handles skew]
+  tradeoffs: [Hot keys, Analytics off the request path, Expiry handling]
+pitfalls:
+  - Spending ten minutes on hashing before drawing anything.
+  - Forgetting the read/write ratio, so the cache never comes up.
+  - Using 301 without knowing it disables click counting.
+reference:
+  blocks:
+    - ["users", "client", 0, 140, {"label": "Users", "rps": 4000, "readRatio": 0.99}]
+    - ["lb", "load_balancer", 300, 140, {"label": "Load balancer (L7)", "tech": "AWS ALB", "note": "Spreads HTTP requests across link service pods"}]
+    - ["api", "service", 590, 140, {"label": "Link service", "tech": "Go service", "note": "Redirects and creates links", "replicas": 6}]
+    - ["cache", "cache", 900, 20, {"label": "Hot links", "tech": "Redis", "note": "code → long URL, cache-aside", "replicas": 3, "hitRate": 0.9}]
+    - ["store", "database", 900, 260, {"label": "URL store", "tech": "DynamoDB, key = code", "note": "Every link ever created", "replicas": 3, "capacity": 10000}]
+  arrows:
+    - ["users", "lb", "GET /{code} → 302; POST /links"]
+    - ["lb", "api", "HTTP"]
+    - ["api", "cache", "GET code (cache-aside)"]
+    - ["api", "store", "miss: GetItem; create: conditional PutItem"]
+# How to defend each block when the interviewer points at it.
+defend:
+  lb: {"why": "Stateless HTTP pods behind a standard L7 load balancer with health checks.", "alternatives": ["A CDN in front can cache redirects too, at the cost of losing click analytics on cached hits."], "questions": [{"q": "301 or 302?", "a": "302 if you want click analytics (every click reaches you); 301 lets browsers cache it and saves load but you stop seeing repeat clicks."}]}
+  api: {"why": "Redirects (99% of traffic) and link creation. Stateless, so it scales by adding pods.", "alternatives": [], "questions": [{"q": "How do you generate codes?", "a": "Base62 of a unique id from a counter range handed out per pod, or random 7 chars with a conditional put that retries on collision. 62^7 is about 3.5 trillion."}]}
+  cache: {"why": "Link popularity is very skewed, so a small cache answers most redirects in about a millisecond.", "alternatives": ["Serve from a CDN at the edge for the hottest links."], "questions": [{"q": "Cache gets a deleted or expired link?", "a": "Delete the key when a link is removed, and cache with a TTL no longer than the link's expiry."}]}
+  store: {"why": "Pure key-value access by code, huge and growing, so a KV store that scales reads and writes without manual sharding.", "alternatives": ["Postgres works fine at this scale with code as primary key; Cassandra also fits."], "questions": [{"q": "Two users get the same random code?", "a": "The put is conditional on the key not existing; on conflict, generate another."}]}

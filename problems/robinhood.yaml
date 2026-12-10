@@ -1,0 +1,156 @@
+id: robinhood
+title: "Stock trading app (Robinhood)"
+difficulty: hard
+tags: ["finance", "real-time", "consistency"]
+names: ["robinhood", "stock trading app", "brokerage app", "webull", "e*trade"]
+keywords: ["stocks", "stock", "trading", "trade", "orders", "order", "brokerage", "portfolio", "price", "quotes", "buy", "sell"]
+prompt: "Design a brokerage app where users see live stock prices, place buy and sell orders that we route to an exchange, and see order status and their portfolio update."
+patterns: ["pattern-real-time-updates", "pattern-multi-step", "concept-transactions"]
+core_entities:
+  - "User / account: cash balance, buying power"
+  - "Order: symbol, side, qty, type, status, exchange order id"
+  - "Position: symbol, quantity, average cost"
+  - "Quote: symbol, bid, ask, last"
+requirements:
+  functional:
+    - "See live prices for symbols I'm viewing."
+    - "Place market and limit orders; cancel open orders."
+    - "See order status and fills."
+    - "See portfolio and positions."
+  non_functional:
+    - "Never lose an order or double-submit it to the exchange."
+    - "Order status always reflects the exchange."
+    - "Prices update within about a second."
+    - "Huge spikes at market open and on news."
+  out_of_scope:
+    - "Being an exchange or matching engine (we route to one), options, margin calculations (mention)."
+estimates:
+  - { label: "Users", value: "~20M users, ~2M concurrent at open" }
+  - { label: "Orders", value: "~5M orders/day, peaks ~2k/s at open" }
+  - { label: "Quotes", value: "~10k symbols with many updates/s each from the market data feed" }
+api:
+  - "POST /orders {symbol, side, qty, type, limit_price} + Idempotency-Key → order (pending)"
+  - "DELETE /orders/{id}"
+  - "GET /orders/{id}, GET /portfolio"
+  - "WebSocket: subscribe symbols → quotes; order updates"
+data_model:
+  - "orders: id, user_id, client_order_id UNIQUE, symbol, side, qty, filled_qty, status, exchange_order_id"
+  - "positions: user_id, symbol, qty, avg_cost; balances: user_id, cash, reserved"
+  - "order events: append-only log of status changes from the exchange"
+steps:
+  - phase: requirements
+    title: "Quotes, orders, portfolio"
+    say: "Live prices, placing and cancelling orders that we route to an exchange or market maker, order status, and portfolio. Two big constraints: never lose or duplicate an order, and survive market-open spikes. We are not the exchange."
+    points: ["Quotes / orders / portfolio", "Exactly the right orders", "Market-open spikes"]
+  - phase: estimation
+    title: "Orders are few, quotes are many"
+    say: "A few million orders a day, peaking around two thousand a second at the open. Quotes are the firehose: thousands of symbols updating many times a second, to millions of connected users."
+    points: ["~2k orders/s peak", "Quote firehose", "~2M concurrent at open"]
+  - phase: api
+    title: "Idempotent orders, streamed updates"
+    say: "Placing an order takes an idempotency key and returns a pending order. Status and fills arrive later. A WebSocket carries quotes for subscribed symbols and order updates."
+    points: ["Idempotency-Key", "Pending then fills", "WebSocket quotes + updates"]
+  - phase: data_model
+    title: "Orders, balances, positions"
+    say: "Orders with a unique client order id and a status machine; balances with a reserved amount for open buy orders; positions updated from fills; and an append-only event log of every exchange message."
+    points: ["client_order_id UNIQUE", "Reserve buying power", "Event log from exchange"]
+  - phase: high_level
+    title: "Order service, exchange gateway, quote fan-out"
+    say: "The order service validates, reserves buying power and writes the order, then a FIX gateway sends it to the exchange. Exchange responses flow back through Kafka to update orders, positions and balances and to notify the user. Market data comes in from a feed, into a pub/sub per symbol, and WebSocket gateways push it to subscribers."
+    points: ["Order service + reservation", "FIX gateway to exchange", "Quote pub/sub → WebSockets"]
+    reveal: [users, lb, ws, order_svc, db, quotes_cache, outbox, fix_gw, exchange, feed, feed_handler, quote_bus]
+  - phase: deep_dive
+    title: "Order safety, status consistency, quote fan-out"
+    say: "Deep dives: never losing or duplicating orders, keeping status in sync with the exchange, and pushing quotes to millions."
+    points: ["Idempotency + outbox", "Exchange is the source of truth", "Per-symbol channels, conflation"]
+  - phase: tradeoffs
+    title: "Wrap up"
+    say: "Reserving buying power up front can block a second order briefly, but prevents overspending. Status is eventually consistent with the exchange, reconciled continuously. And quote conflation drops intermediate ticks to keep clients fast."
+    points: ["Reservation over overspend", "Reconcile with exchange", "Conflated quotes"]
+deep_dives:
+  - id: order-safety
+    title: "Never losing or duplicating an order"
+    question: "The user taps buy, the network drops, and the app retries. How do you make sure exactly one order reaches the exchange?"
+    asks: ["How do you make order placement idempotent?", "What if the service crashes after sending to the exchange?", "How do you avoid duplicate orders?"]
+    answer: "The app sends a client order id as an idempotency key, unique in the orders table, so a retry returns the existing order. In one transaction we insert the order, reserve buying power, and write an outbox row. A relay sends outbox rows to the FIX gateway, using our order id as the exchange's client order id, so if we resend after a crash the exchange rejects the duplicate. Nothing is sent that isn't committed, and nothing committed is lost."
+    points: ["client_order_id UNIQUE", "Order + reservation + outbox in one txn", "Our id as FIX ClOrdID", "Exchange dedupes resends"]
+    options:
+      - { level: bad, idea: "Call the exchange from the request, then write the database", why: "A crash in between leaves a live order we don't know about." }
+      - { level: good, idea: "Write the order, then call the exchange", why: "No unknown orders, but a crash after writing may never send it, or send twice on retry." }
+      - { level: great, idea: "Idempotency key plus transactional outbox and exchange-level ClOrdID dedupe", why: "Every committed order is sent once, even across crashes and retries." }
+  - id: status-sync
+    title: "Keeping order status right"
+    question: "How do you make sure what the user sees matches what actually happened at the exchange?"
+    asks: ["How do you track order fills?", "How do you reconcile with the exchange?"]
+    answer: "The exchange is the source of truth. Every execution report from the FIX session goes into Kafka in order, and a consumer applies it idempotently by exchange execution id: update filled quantity and status, adjust position and balance, release unused reservation. FIX sequence numbers detect gaps and request resends. A reconciliation job compares our open orders with the exchange's at intervals and end of day."
+    points: ["Execution reports → Kafka in order", "Apply idempotently by exec id", "FIX sequence gap recovery", "Periodic reconciliation"]
+    options:
+      - { level: bad, idea: "Poll the exchange for each order's status", why: "Slow and heavy at the open." }
+      - { level: good, idea: "Apply execution reports as they arrive", why: "Fast, but a missed message leaves an order stuck forever." }
+      - { level: great, idea: "Ordered, idempotent application plus gap recovery and reconciliation", why: "Fast, and any drift is detected and fixed." }
+  - id: quotes
+    title: "Pushing live quotes to millions"
+    question: "Two million users have the app open at the market open. How do they all get live prices?"
+    asks: ["How do you stream stock prices?", "How do you fan out market data?"]
+    answer: "A market data feed handler normalizes the exchange feed and publishes each symbol's latest quote to a per-symbol pub/sub channel. WebSocket gateways subscribe to the symbols their connected users watch and push to them, conflating to at most a few updates per second per symbol per client, since only the latest price matters. A snapshot cache gives the current price when a client subscribes."
+    points: ["Feed handler → per-symbol channels", "Gateways subscribe to watched symbols", "Conflate to latest", "Snapshot on subscribe"]
+    options:
+      - { level: bad, idea: "Clients poll a quote API", why: "Millions of requests a second at the open." }
+      - { level: good, idea: "Push every tick to every subscriber", why: "Slow clients fall behind and gateways drown." }
+      - { level: great, idea: "Per-symbol channels with conflation and a snapshot cache", why: "Bounded work per client and always the latest price." }
+rubric:
+  requirements: ["Quotes / orders / portfolio", "Exactly the right orders", "Market-open spikes"]
+  estimation: ["~2k orders/s peak", "Quote firehose", "~2M concurrent at open"]
+  api: ["Idempotency-Key", "Pending then fills", "WebSocket quotes + updates"]
+  data_model: ["client_order_id UNIQUE", "Reserve buying power", "Event log from exchange"]
+  high_level: ["Order service + reservation", "FIX gateway to exchange", "Quote pub/sub → WebSockets"]
+  deep_dive: ["Idempotency + outbox", "Exchange is the source of truth", "Per-symbol channels, conflation"]
+  tradeoffs: ["Reservation over overspend", "Reconcile with exchange", "Conflated quotes"]
+pitfalls:
+  - "Calling the exchange before the order is durably recorded."
+  - "No idempotency key on order placement."
+  - "Pushing every tick to every client unconflated."
+  - "Trusting our own order state over the exchange."
+levels:
+  mid: "Orders stored and sent to the exchange, prices shown, portfolio updated."
+  senior: "Idempotent orders with outbox, execution reports applied idempotently, per-symbol quote fan-out with conflation."
+  staff: "FIX session recovery and reconciliation, buying power and risk checks, market-open capacity planning."
+reference:
+  blocks:
+    - ["users", "client", 0, 0, {"label": "App users", "rps": 30000, "readRatio": 0.9}]
+    - ["lb", "load_balancer", 260, 0, {"label": "Edge LB", "tech": "Envoy"}]
+    - ["ws","service",520,0,{"label":"Quote WebSocket gateways","tech":"Go, conflating per client","note":"Hold user sockets","replicas":74}]
+    - ["order_svc","service",520,150,{"label":"Order + portfolio service","tech":"Go service","note":"Validate, reserve, outbox","replicas":5}]
+    - ["db","database",780,0,{"label":"Orders, balances, positions","tech":"Postgres (sync standby)","replicas":3}]
+    - ["quotes_cache", "cache", 780, 150, {"label": "Quote snapshots", "tech": "Redis", "hitRate": 1}]
+    - ["outbox", "queue", 1040, 0, {"label": "order-outbox", "tech": "Debezium → Kafka"}]
+    - ["fix_gw","worker",1300,0,{"label":"FIX gateway","tech":"QuickFIX/J sessions","note":"Sends orders, receives execution reports","replicas":10}]
+    - ["exchange","service",1560,0,{"label":"Exchange / market makers","tech":"External FIX venues","replicas":5}]
+    - ["feed", "client", 0, 150, {"label": "Market data feed", "rps": 20000, "readRatio": 0}]
+    - ["feed_handler","worker",260,150,{"label":"Feed handler","tech":"Go, normalizes ticks","replicas":67}]
+    - ["quote_bus", "queue", 520, 300, {"label": "Per-symbol channels", "tech": "Redis Pub/Sub / NATS"}]
+  arrows:
+    - ["users", "lb", "HTTPS orders + WSS quotes"]
+    - ["lb", "ws", "reads", "WSS subscribe symbols"]
+    - ["lb", "order_svc", "writes", "POST /orders, GET /portfolio"]
+    - ["ws", "quotes_cache", "reads", "snapshot on subscribe"]
+    - ["order_svc", "db", "txn: order + reservation + outbox row"]
+    - ["db", "outbox", "writes", "CDC of outbox rows"]
+    - ["outbox", "fix_gw", "orders to send"]
+    - ["fix_gw", "exchange", "FIX NewOrderSingle (ClOrdID = our id)"]
+    - ["feed", "feed_handler", "exchange market data"]
+    - ["feed_handler", "quotes_cache", "SET latest quote"]
+    - ["feed_handler", "quote_bus", "PUBLISH symbol:{s}"]
+    - ["quote_bus", "ws", "push", "SUBSCRIBE watched symbols"]
+# How to defend each block when the interviewer points at it.
+defend:
+  lb: {"why": "Routes quote sockets and order calls to separate tiers so a quote surge can't slow trading.", "alternatives": ["AWS ALB + NLB."], "questions": [{"q": "Why split the tiers?", "a": "Quotes are millions of long-lived sockets; orders are few but critical. They scale and fail independently."}]}
+  ws: {"why": "Hold user sockets, subscribe to watched symbols and push conflated quotes and order updates.", "alternatives": [], "questions": [{"q": "A slow client?", "a": "Keep only the latest quote per symbol in its buffer, so it always gets the newest price, never a backlog."}]}
+  order_svc: {"why": "Validates orders, reserves buying power and writes the order with an outbox row in one transaction.", "alternatives": [], "questions": [{"q": "How do you stop a user spending the same cash twice?", "a": "Reserve the order's cost in the same transaction with a check that cash minus reserved stays non-negative."}]}
+  db: {"why": "Orders and balances need transactions and must survive failover without losing commits, so a synchronous standby.", "alternatives": ["CockroachDB for multi-region."], "questions": [{"q": "Why synchronous replication?", "a": "Losing a committed order or reservation on failover is unacceptable."}]}
+  quotes_cache: {"why": "Latest quote per symbol so a new subscriber gets a price immediately.", "alternatives": [], "questions": [{"q": "Is it the source of truth?", "a": "No, the feed is; the cache is overwritten on every tick."}]}
+  outbox: {"why": "Committed orders flow to the FIX gateway via CDC, so no order is sent without being recorded.", "alternatives": [], "questions": [{"q": "Why not send from the order service directly?", "a": "A crash between commit and send would lose the order; the outbox guarantees delivery."}]}
+  fix_gw: {"why": "Maintains FIX sessions with venues, sends orders and receives execution reports with sequence numbers.", "alternatives": [], "questions": [{"q": "The FIX session drops?", "a": "Reconnect and resend from the last sequence number; the venue replays missed reports and rejects duplicate ClOrdIDs."}]}
+  exchange: {"why": "The venue that actually matches orders; the source of truth for fills.", "alternatives": [], "questions": [{"q": "What if the venue rejects the order?", "a": "The rejection report updates the order to rejected and releases the reservation."}]}
+  feed_handler: {"why": "Normalizes the exchange feed into quotes and publishes the latest per symbol.", "alternatives": [], "questions": [{"q": "Feed gaps?", "a": "Sequence numbers detect them; request a snapshot from the feed provider and continue."}]}
+  quote_bus: {"why": "Per-symbol channels so each tick is published once and reaches only gateways with watchers.", "alternatives": ["Kafka if quotes needed durability."], "questions": [{"q": "Why not Kafka?", "a": "Quotes are latest-value-wins and short-lived; a lightweight pub/sub is faster and enough."}]}

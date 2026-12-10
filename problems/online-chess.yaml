@@ -1,0 +1,150 @@
+id: online-chess
+title: "Online chess (Lichess / chess.com)"
+difficulty: medium
+tags: ["real-time", "matchmaking"]
+names: ["lichess", "chess.com", "online chess", "chess game"]
+keywords: ["chess", "game", "games", "moves", "move", "matchmaking", "rating", "elo", "clock", "opponent", "spectators"]
+prompt: "Design an online chess platform where players are matched by rating, play real-time games with clocks, and spectators can watch live."
+patterns: ["pattern-real-time-updates", "pattern-contention", "tech-redis"]
+core_entities:
+  - "Player: rating"
+  - "Game: players, time control, moves, clocks, status"
+  - "Move: game, ply, move, timestamp"
+  - "Seek: a player waiting for a match"
+requirements:
+  functional:
+    - "Find an opponent of similar rating for a time control."
+    - "Play: send moves, receive the opponent's moves, clocks tick."
+    - "Spectate live games."
+    - "Update ratings when a game ends."
+  non_functional:
+    - "Moves arrive within ~100 ms."
+    - "Illegal moves and out-of-turn moves are rejected."
+    - "Clocks are fair despite network latency."
+    - "Games survive a server restart."
+  out_of_scope:
+    - "Chess engines and analysis, cheat detection details (mention), tournaments."
+estimates:
+  - { label: "Players", value: "~100k concurrent games ≈ 200k players" }
+  - { label: "Moves", value: "~1 move every few seconds per game ≈ 50k moves/s" }
+  - { label: "Spectators", value: "Top games ~100k viewers" }
+api:
+  - "POST /seeks {time_control} → matched game_id (or wait)"
+  - "WebSocket /games/{id}: send move; receive moves, clocks, game end"
+  - "SSE /games/{id}/watch for spectators"
+data_model:
+  - "games: id, white_id, black_id, time_control, status, result, pgn"
+  - "live game state (in memory on the game server + Redis): fen, move list, clocks, turn"
+  - "ratings: player_id, rating, deviation (Glicko-2)"
+steps:
+  - phase: requirements
+    title: "Match, play, watch"
+    say: "Match players by rating, play real-time games with clocks, let spectators watch, and update ratings at the end. Moves must be validated, clocks fair, and games must survive a server failure."
+    points: ["Match / play / watch", "Validated moves", "Fair clocks"]
+  - phase: estimation
+    title: "Many small games"
+    say: "A hundred thousand concurrent games with a move every few seconds is tens of thousands of moves a second, each tiny. The challenge is latency and per-game state, not volume."
+    points: ["~100k games", "~50k moves/s", "Latency + state"]
+  - phase: api
+    title: "Seek, then a socket"
+    say: "A seek request finds an opponent. Each game has a WebSocket for moves, clocks and results. Spectators get a server-sent event stream."
+    points: ["POST /seeks", "WebSocket per game", "SSE for spectators"]
+  - phase: data_model
+    title: "Live state in memory, results durable"
+    say: "A live game's state, position, moves and clocks, lives in memory on the server that owns the game, mirrored to Redis after each move. Finished games are stored durably with their PGN, and ratings are updated."
+    points: ["In-memory game state", "Mirror to Redis per move", "PGN when finished"]
+  - phase: high_level
+    title: "Matchmaker, game servers, spectator fan-out"
+    say: "Seeks go to a matchmaker that pairs players by rating and time control and assigns the game to a game server. Both players connect to that server over WebSockets; it validates moves, runs clocks, and publishes moves to a channel that spectator gateways subscribe to. At the end it writes the game to Postgres and updates ratings."
+    points: ["Matchmaker", "Game server owns the game", "Spectators via pub/sub"]
+    reveal: [players, lb, api, game_ws, redis, moves, spectate, finished, rater, db]
+  - phase: deep_dive
+    title: "Matchmaking, game authority, clocks"
+    say: "Deep dives: pairing quickly by rating, one authoritative server per game with recovery, and fair clocks."
+    points: ["Rating buckets that widen", "Single owner + Redis mirror", "Server-side clocks with lag compensation"]
+  - phase: tradeoffs
+    title: "Wrap up"
+    say: "One server per game keeps logic simple, but a crash needs recovery from Redis. Widening rating windows trades match quality for wait time. And lag compensation is fairer but can be gamed if unbounded."
+    points: ["Single owner", "Quality vs wait", "Bounded lag compensation"]
+deep_dives:
+  - id: matchmaking
+    title: "Matchmaking by rating"
+    question: "How do you pair a player with an opponent of similar rating quickly?"
+    asks: ["How does matchmaking work?", "What if no one with a similar rating is waiting?"]
+    answer: "Seeks wait in a sorted set per time control in Redis, scored by rating. A matchmaker looks for the closest rating within a window, say plus or minus fifty, and removes both atomically with a Lua script so two matchmakers can't pair the same player twice. The window widens the longer someone waits, so nobody waits forever."
+    points: ["Sorted set per time control", "Closest rating within a window", "Atomic pair + remove", "Window widens over time"]
+    options:
+      - { level: bad, idea: "First come, first served", why: "A beginner gets paired with a grandmaster." }
+      - { level: good, idea: "Fixed rating window", why: "Good matches, but people outside busy ranges wait forever." }
+      - { level: great, idea: "Sorted set with a widening window and atomic pairing", why: "Fast, fair matches and no double pairing." }
+  - id: game-authority
+    title: "One authoritative server per game"
+    question: "Who decides whether a move is legal, and what happens if that server crashes mid-game?"
+    asks: ["How do you validate moves?", "How do you recover a game if the server dies?"]
+    answer: "Each game is owned by one game server, which validates every move against the position and whose turn it is, applies it, and broadcasts it. After each move it writes the move list and clocks to Redis. If the server crashes, the game is reassigned; the new server loads the state from Redis, and the players' clients reconnect. A sequence number on each move lets clients and server agree on the position."
+    points: ["Single owner validates moves", "Mirror state to Redis per move", "Reassign + reload on crash", "Move sequence numbers"]
+    options:
+      - { level: bad, idea: "Trust each client to validate and relay moves", why: "Cheaters send illegal moves." }
+      - { level: good, idea: "Validate on a stateless server reading the database each move", why: "Correct but slow, and a database write per move." }
+      - { level: great, idea: "In-memory authoritative owner with Redis mirror for recovery", why: "Fast validation and a game survives a crash." }
+  - id: clocks
+    title: "Fair clocks over the network"
+    question: "A player's move takes 200 ms to reach the server. Whose clock pays for that?"
+    asks: ["How do chess clocks work online?", "How do you handle network lag in clocks?"]
+    answer: "The server is the authority for clocks: it starts a player's clock when it sends them the opponent's move and stops it when their move arrives. To be fair to players on slow connections, the client measures its own thinking time and the server credits back the measured network lag, capped to a small amount so it can't be abused. Timeouts are declared by the server."
+    points: ["Server-side clock", "Client-measured lag credited back", "Cap the compensation", "Server declares timeouts"]
+    options:
+      - { level: bad, idea: "Clients run their own clocks", why: "Trivially cheated." }
+      - { level: good, idea: "Server clocks with no compensation", why: "Fair against cheating, unfair to players far from the server." }
+      - { level: great, idea: "Server clocks with capped lag compensation", why: "Fair for honest players and bounded for cheaters." }
+rubric:
+  requirements: ["Match / play / watch", "Validated moves", "Fair clocks"]
+  estimation: ["~100k games", "~50k moves/s", "Latency + state"]
+  api: ["POST /seeks", "WebSocket per game", "SSE for spectators"]
+  data_model: ["In-memory game state", "Mirror to Redis per move", "PGN when finished"]
+  high_level: ["Matchmaker", "Game server owns the game", "Spectators via pub/sub"]
+  deep_dive: ["Rating buckets that widen", "Single owner + Redis mirror", "Server-side clocks with lag compensation"]
+  tradeoffs: ["Single owner", "Quality vs wait", "Bounded lag compensation"]
+pitfalls:
+  - "Trusting clients to validate moves or keep time."
+  - "Writing every move synchronously to the main database."
+  - "No plan for a game server crash."
+levels:
+  mid: "Matchmaking, WebSocket moves, game stored at the end."
+  senior: "Rating-window matchmaking with atomic pairing, authoritative game servers with recovery, server clocks."
+  staff: "Lag compensation details, spectator fan-out for huge games, and cheat detection pipelines."
+reference:
+  blocks:
+    - ["players", "client", 0, 0, {"label": "Players + spectators", "rps": 60000, "readRatio": 0.5}]
+    - ["lb", "load_balancer", 260, 0, {"label": "Edge LB", "tech": "Envoy"}]
+    - ["api","service",520,0,{"label":"Lobby + matchmaker","tech":"Go service","note":"Seeks, pairing, assignment","replicas":25}]
+    - ["game_ws","service",520,150,{"label":"Game WebSocket servers","tech":"Scala/Go, one owner per game","note":"Validate moves, run clocks","replicas":97}]
+    - ["redis", "cache", 780, 0, {"label": "Seeks + live game state", "tech": "Redis (sorted sets, hashes)", "hitRate": 1}]
+    - ["moves", "queue", 780, 150, {"label": "Game channels", "tech": "Redis Pub/Sub per game"}]
+    - ["spectate","service",260,150,{"label":"Spectator gateways","tech":"Go SSE servers","replicas":25}]
+    - ["finished", "queue", 780, 300, {"label": "finished-games", "tech": "Kafka"}]
+    - ["rater","worker",1040,0,{"label":"Result writer","tech":"Go consumer","note":"Store PGN, update Glicko ratings","replicas":50}]
+    - ["db","database",1300,0,{"label":"Games + ratings","tech":"Postgres (or MongoDB like Lichess)","replicas":15}]
+  arrows:
+    - ["players", "lb", "WSS games, SSE watch, HTTPS seeks"]
+    - ["lb", "api", "writes", "POST /seeks"]
+    - ["lb", "game_ws", "WebSocket /games/{id}: moves"]
+    - ["api", "game_ws", "push", "assign new game to its owner"]
+    - ["api", "redis", "ZADD seek, atomic pair"]
+    - ["game_ws", "redis", "mirror state per move"]
+    - ["game_ws", "moves", "writes", "PUBLISH game:{id} move"]
+    - ["moves", "spectate", "push", "moves to watchers"]
+    - ["game_ws", "finished", "writes", "game over"]
+    - ["finished", "rater", "consumer group"]
+    - ["rater", "db", "insert game, update ratings"]
+# How to defend each block when the interviewer points at it.
+defend:
+  lb: {"why": "Routes seeks to the lobby and game sockets to the server owning each game.", "alternatives": [], "questions": [{"q": "How does a player reach the right game server?", "a": "The matchmaker returns the server's address for the game, and the LB routes by game id to it."}]}
+  api: {"why": "Holds seeks and pairs players atomically by rating and time control.", "alternatives": [], "questions": [{"q": "Two matchmakers pair the same player?", "a": "Pairing runs in one Lua script that removes both seeks atomically, so it can't happen."}]}
+  game_ws: {"why": "Each game has one authoritative server that validates moves and runs clocks.", "alternatives": [], "questions": [{"q": "How many games per server?", "a": "Thousands; a game is a few KB of state and a move every few seconds."}]}
+  redis: {"why": "Seeks as sorted sets and a mirror of every live game for recovery.", "alternatives": [], "questions": [{"q": "Redis itself fails?", "a": "A replica is promoted; at worst a game loses its last move and both clients resync."}]}
+  moves: {"why": "Each move is published once per game; spectator gateways subscribe to games being watched.", "alternatives": ["NATS."], "questions": [{"q": "A top game with 100k viewers?", "a": "Still one publish per move; the gateways fan out locally."}]}
+  spectate: {"why": "Holds spectators' SSE connections, separate from players so a crowd can't slow a game.", "alternatives": [], "questions": [{"q": "Why not watch over the game server's socket?", "a": "Spectators can outnumber players thousands to one; isolating them protects the game."}]}
+  finished: {"why": "Finished games flow to storage and rating updates off the game path.", "alternatives": ["SQS."], "questions": [{"q": "Why not write the result from the game server?", "a": "Decoupling keeps game servers fast and lets analytics and anti-cheat read the same events."}]}
+  rater: {"why": "Stores the PGN and updates both players' ratings.", "alternatives": [], "questions": [{"q": "A result is processed twice?", "a": "The game id is unique; the second insert is a no-op and ratings update only once."}]}
+  db: {"why": "Durable game history and ratings.", "alternatives": [], "questions": [{"q": "Billions of games?", "a": "Partition by game date; old games move to cheaper storage."}]}

@@ -1,0 +1,147 @@
+id: tinder
+title: "Dating app swipes and matches (Tinder)"
+difficulty: medium
+tags: ["geospatial", "consistency"]
+names: ["tinder", "bumble", "hinge", "dating app"]
+keywords: ["swipe", "swipes", "match", "matches", "profiles", "dating", "nearby", "like", "deck"]
+prompt: "Design a dating app where people see a stack of nearby profiles, swipe right or left, and get notified instantly when two people like each other."
+patterns: ["concept-geospatial", "pattern-contention", "pattern-real-time-updates"]
+core_entities:
+  - "User / profile: photos, age, location, preferences"
+  - "Swipe: swiper, swipee, direction"
+  - "Match: two users who liked each other"
+  - "Deck: a precomputed list of candidates for a user"
+requirements:
+  functional:
+    - "Set up a profile and preferences (age range, distance)."
+    - "See a deck of nearby candidates."
+    - "Swipe right or left."
+    - "Get notified of a match when both swiped right."
+  non_functional:
+    - "Matches are never missed, even when both swipe at the same instant."
+    - "Deck loads instantly; swiping feels instant."
+    - "Don't show profiles I already swiped on."
+    - "Location updates are frequent but can be approximate."
+  out_of_scope:
+    - "Chat after the match (mention it's a chat system), payments, moderation."
+estimates:
+  - { label: "Users", value: "~20M DAU, ~100 swipes each ≈ 2B swipes/day ≈ 25k swipes/s" }
+  - { label: "Storage", value: "2B swipes × ~30 B ≈ 60 GB/day of swipe records" }
+  - { label: "Decks", value: "Precompute ~200 candidates per active user" }
+api:
+  - "GET /deck → candidate profiles"
+  - "POST /swipes {target_id, direction} → {match: bool}"
+  - "PUT /me/location {lat, lng}"
+  - "Push: match notification"
+data_model:
+  - "profiles: user_id, age, gender, photos[], prefs, geohash"
+  - "swipes: (swiper_id, swipee_id) PK, direction, created_at"
+  - "matches: user_a, user_b (a < b), created_at"
+  - "decks (Redis): deck:{user_id} → list of candidate ids; seen filter as a Bloom filter per user"
+steps:
+  - phase: requirements
+    title: "Deck, swipe, match"
+    say: "Profiles, a deck of nearby candidates, swipes, and instant match notifications. The interesting constraints: never miss a match when two people swipe at once, never re-show a profile, and keep the deck instant."
+    points: ["Deck / swipe / match", "No missed matches", "No repeats"]
+  - phase: estimation
+    title: "Swipes are the write load"
+    say: "Twenty million daily users swiping a hundred times is about twenty-five thousand swipes a second. Swipes are tiny, but the volume means a write-optimized store keyed by user pairs."
+    points: ["~25k swipes/s", "~60 GB/day swipes", "Precomputed decks"]
+  - phase: api
+    title: "Swipe returns match"
+    say: "Swipe is a single POST that returns whether it created a match, so the swiper sees it immediately. The other person gets a push notification. Location is a separate, frequent update."
+    points: ["POST swipe → match flag", "Push to the other user", "Location updates"]
+  - phase: data_model
+    title: "Swipes keyed by the pair"
+    say: "Swipes keyed by swiper and swipee, so 'did they like me?' is one lookup. Matches store the pair in a canonical order. Decks are precomputed lists in Redis, and a Bloom filter per user tracks who they've seen."
+    points: ["(swiper, swipee) key", "Canonical match pair", "Deck + seen filter"]
+  - phase: high_level
+    title: "Swipe service, deck builder, notifications"
+    say: "Swipes go to a swipe service that writes to Cassandra and checks for the reverse like atomically. A match publishes an event, and a notifier sends push notifications. A deck builder queries a geo index of profiles and writes decks to Redis, filtering out people already seen."
+    points: ["Swipe service + atomic check", "Geo deck builder", "Push on match"]
+    reveal: [users, lb, api, redis, swipes_db, profiles, matches, notifier, push]
+  - phase: deep_dive
+    title: "Simultaneous swipes, decks and repeats"
+    say: "Deep dives: making a match impossible to miss when both swipe at once, building decks fast, and not showing repeats."
+    points: ["Atomic reverse check", "Geo index + precompute", "Bloom filter"]
+  - phase: tradeoffs
+    title: "Wrap up"
+    say: "Precomputed decks can be slightly stale, trading freshness for instant loads. The Bloom filter can rarely skip someone new, which is acceptable. And the atomic match check costs a little latency on each swipe for correctness."
+    points: ["Stale decks for speed", "Bloom false positives", "Correct matches"]
+deep_dives:
+  - id: match-race
+    title: "Simultaneous swipes"
+    question: "Alice and Bob swipe right on each other at the same instant. How do you make sure the match isn't missed?"
+    asks: ["How do you detect a match?", "What if both users swipe at the same time?", "How do you avoid race conditions on matches?"]
+    answer: "Put both directions of a pair in one place and check atomically. For example, a Redis key per pair sorted by user id, updated by a Lua script that records this direction and returns whether the other direction is already there; or a single row per pair in the database updated with a conditional write. Either way, the second swipe always sees the first and creates the match, and a match row with a unique pair key prevents duplicates."
+    points: ["One record per pair", "Atomic record-and-check", "Unique match key"]
+    options:
+      - { level: bad, idea: "Insert my swipe, then read whether they liked me", why: "Both requests insert, both read before the other's write is visible, and nobody gets a match." }
+      - { level: good, idea: "A distributed lock per pair", why: "Correct, but adds a lock round trip to every swipe." }
+      - { level: great, idea: "Atomic record-and-check on a per-pair key (Lua script or conditional write)", why: "One atomic step, no lock, and the second swipe always finds the first." }
+  - id: decks
+    title: "Building the deck"
+    question: "How do you show someone a stack of nearby, relevant profiles instantly?"
+    asks: ["How do you find nearby users?", "How do you generate recommendations?", "How does the profile deck work?"]
+    answer: "A deck builder runs in the background for active users: query a geo index of profiles for people within the distance and age preferences, filter out those already swiped, rank them, and store the top couple of hundred ids in Redis. Opening the app reads the deck, and it's refilled when it runs low or the user moves far."
+    points: ["Geo index query", "Filter + rank", "Precompute into Redis", "Refill when low"]
+    options:
+      - { level: bad, idea: "Query all users within range on each app open", why: "Slow geo plus filter queries on the hot path." }
+      - { level: good, idea: "Cache the query results per area", why: "Fast, but not personalized and repeats people." }
+      - { level: great, idea: "Per-user precomputed decks refreshed in the background", why: "Instant loads, personalized, and the expensive query runs off the hot path." }
+  - id: no-repeats
+    title: "Never showing a profile twice"
+    question: "How do you avoid showing me someone I already swiped on?"
+    asks: ["How do you filter already-seen profiles?", "Why use a Bloom filter?"]
+    answer: "Keep a Bloom filter per user of everyone they've swiped on, in Redis. The deck builder checks each candidate against it, which is tiny and constant time. A false positive just means we occasionally skip someone new, never a repeat. The swipe table remains the source of truth to rebuild the filter."
+    points: ["Bloom filter per user", "False positives only skip", "Rebuild from swipes"]
+    options:
+      - { level: bad, idea: "Look up every candidate in the swipe table", why: "Hundreds of lookups per deck build." }
+      - { level: good, idea: "A set of swiped ids in Redis", why: "Exact, but heavy users swipe tens of thousands of times." }
+      - { level: great, idea: "Bloom filter per user", why: "Kilobytes per user and no repeats; an occasional skipped profile is harmless." }
+rubric:
+  requirements: ["Deck / swipe / match", "No missed matches", "No repeats"]
+  estimation: ["~25k swipes/s", "~60 GB/day swipes", "Precomputed decks"]
+  api: ["POST swipe → match flag", "Push to the other user", "Location updates"]
+  data_model: ["(swiper, swipee) key", "Canonical match pair", "Deck + seen filter"]
+  high_level: ["Swipe service + atomic check", "Geo deck builder", "Push on match"]
+  deep_dive: ["Atomic reverse check", "Geo index + precompute", "Bloom filter"]
+  tradeoffs: ["Stale decks for speed", "Bloom false positives", "Correct matches"]
+pitfalls:
+  - "Insert-then-read match detection that races."
+  - "Geo queries on every app open."
+  - "Showing already-swiped profiles."
+levels:
+  mid: "Swipes stored, matches detected, a nearby query for the deck."
+  senior: "Atomic match detection, precomputed decks from a geo index, and a seen filter."
+  staff: "Recommendation quality and fairness, location privacy, and hot spots in dense cities."
+reference:
+  blocks:
+    - ["users", "client", 0, 0, {"label": "App users", "rps": 30000, "readRatio": 0.3}]
+    - ["lb", "load_balancer", 260, 0, {"label": "API gateway (L7)", "tech": "Envoy"}]
+    - ["api","service",520,0,{"label":"Swipe + deck service","tech":"Go service","note":"Swipes, deck reads, location","replicas":50}]
+    - ["redis", "cache", 780, 0, {"label": "Decks, pair keys, seen filters", "tech": "Redis Cluster + Lua", "note": "Atomic swipe check per pair", "hitRate": 0.9}]
+    - ["swipes_db","database",780,150,{"label":"Swipes + matches","tech":"Cassandra, key = (swiper, swipee)","note":"Durable swipe log and matches","replicas":18}]
+    - ["profiles", "read_replica", 780, 300, {"label": "Profile geo index", "tech": "Elasticsearch (geo_point)", "note": "Profiles by location and prefs"}]
+    - ["matches", "queue", 780, 450, {"label": "match-events", "tech": "Kafka"}]
+    - ["notifier","worker",1040,0,{"label":"Match notifier","tech":"Go consumer","note":"Sends push to both users","replicas":70}]
+    - ["push","service",1300,0,{"label":"Push provider","tech":"APNs / FCM (external)","replicas":35}]
+  arrows:
+    - ["users", "lb", "HTTPS /deck, /swipes"]
+    - ["lb", "api", "/deck, /swipes, /location"]
+    - ["api", "redis", "Lua: record swipe + check reverse; GET deck"]
+    - ["api", "swipes_db", "writes", "append swipe, insert match"]
+    - ["api", "profiles", "reads", "deck refill: nearby + prefs"]
+    - ["api", "matches", "writes", "publish match"]
+    - ["matches", "notifier", "consumer group"]
+    - ["notifier", "push", "send match notification"]
+# How to defend each block when the interviewer points at it.
+defend:
+  lb: {"why": "One entry for the app API with auth and rate limits.", "alternatives": ["AWS ALB."], "questions": [{"q": "Rate limits on swipes?", "a": "Yes, per user, which also caps bots."}]}
+  api: {"why": "Records swipes with the atomic match check and serves decks.", "alternatives": [], "questions": [{"q": "Who builds decks?", "a": "The same service in a background mode, or a separate deck builder, refilling decks when they run low."}]}
+  redis: {"why": "Atomic per-pair swipe state, precomputed decks and Bloom filters all need fast in-memory access.", "alternatives": ["DynamoDB conditional writes for the pair state."], "questions": [{"q": "What if Redis loses data?", "a": "Swipes are also written to Cassandra; the pair state and filters can be rebuilt from there."}]}
+  swipes_db: {"why": "Tens of thousands of tiny writes a second, keyed by user pair: a wide-column store fits.", "alternatives": ["DynamoDB."], "questions": [{"q": "Why not Postgres?", "a": "Postgres could, sharded, but the access pattern is pure key-value at high write volume, which Cassandra handles natively."}]}
+  profiles: {"why": "Profiles indexed by location and preferences for the deck builder's nearby queries.", "alternatives": ["PostGIS; Redis GEO for location only."], "questions": [{"q": "How fresh are locations?", "a": "Updated when the app opens or the user moves a few km; approximate is fine for dating."}]}
+  matches: {"why": "A match event decouples notifying and starting a chat from the swipe request.", "alternatives": ["SQS."], "questions": [{"q": "What else reads it?", "a": "The chat service to open a conversation, and analytics."}]}
+  notifier: {"why": "Sends a push to both people when a match happens.", "alternatives": [], "questions": [{"q": "A push fails?", "a": "Retry with backoff; the match also shows in-app the next time either opens it."}]}
+  push: {"why": "Phones only wake for APNs and FCM pushes.", "alternatives": [], "questions": [{"q": "Is push reliable?", "a": "Best effort, so matches are always visible in the app as well."}]}

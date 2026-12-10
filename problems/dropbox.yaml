@@ -1,0 +1,153 @@
+id: dropbox
+title: "File storage and sync (Dropbox)"
+difficulty: medium
+tags: ["large blobs", "sync"]
+names: ["dropbox", "google drive", "onedrive", "box", "icloud drive"]
+keywords: ["files", "file", "upload", "download", "sync", "folder", "share", "storage", "chunks", "devices"]
+prompt: "Design a service where people upload files from any device, see them synced on their other devices, and share them by link."
+patterns: ["pattern-large-blobs", "pattern-real-time-updates", "concept-api-design"]
+core_entities:
+  - "User"
+  - "File: metadata (name, folder, size, owner, current version)"
+  - "Chunk: a content-addressed piece of a file (hash → blob)"
+  - "FileVersion: which chunks make up the file at a version"
+  - "Share: who can see a file or folder"
+requirements:
+  functional:
+    - "Upload a file, up to tens of GB."
+    - "Download a file."
+    - "Sync changes to the user's other devices."
+    - "Share a file or folder with people or by link."
+  non_functional:
+    - "Files are never lost (11 nines durability from the blob store)."
+    - "Uploads resume after a dropped connection."
+    - "Sync shows up on other devices within seconds."
+    - "Low latency for metadata; downloads limited by bandwidth, not us."
+  out_of_scope:
+    - "Real-time co-editing of a document (that's Google Docs), virus scanning internals."
+estimates:
+  - { label: "Users", value: "~100M DAU, each syncing a handful of changes a day → ~5k metadata writes/s" }
+  - { label: "Storage", value: "~500M users × ~10 GB average ≈ 5 EB; dedup by chunk hash saves a lot" }
+  - { label: "Transfer", value: "Bandwidth is the cost: uploads and downloads go straight to the blob store, never through our servers" }
+api:
+  - "POST /files/upload-init {name, folder, size, chunk_hashes[]} → missing chunk hashes + presigned upload URLs"
+  - "PUT <presigned S3 URL> (client uploads each missing chunk directly)"
+  - "POST /files/{id}/commit {chunk_hashes[], base_version} → new version (409 on conflict)"
+  - "GET /files/{id} → metadata + presigned download URLs per chunk"
+  - "GET /changes?cursor → files changed since the cursor (sync)"
+data_model:
+  - "files: id, owner_id, folder_id, name, size, current_version"
+  - "file_versions: file_id, version, chunk_hashes[], created_by_device"
+  - "chunks: hash (PK), size, s3_key, ref_count"
+  - "changes: user_id, seq, file_id, version (the per-user change log devices sync from)"
+steps:
+  - phase: requirements
+    title: "Upload, download, sync, share"
+    say: "Four flows: upload, download, sync across devices and share. The constraints that shape it are huge files, flaky connections, and never losing a byte. Real-time co-editing is a different product, so I'd keep it out."
+    points: ["Upload / download / sync / share", "Huge files, flaky networks", "Durability above all"]
+  - phase: estimation
+    title: "Bandwidth is the problem"
+    say: "A hundred million daily users is only a few thousand metadata writes a second. The real numbers are exabytes of storage and the bandwidth to move it, so file bytes must go straight between devices and the blob store, never through our app servers."
+    points: ["~5k metadata writes/s", "Exabytes stored", "Bytes bypass our servers"]
+  - phase: api
+    title: "Init, upload chunks, commit"
+    say: "Upload is three steps: init with the list of chunk hashes, which returns only the chunks the server doesn't have, plus presigned URLs; the client uploads those chunks straight to S3; then commit the new version, with the base version for conflict detection. Sync is a change feed with a cursor."
+    points: ["Presigned URLs", "Only missing chunks", "Commit with base_version", "Changes since cursor"]
+  - phase: data_model
+    title: "Files are lists of chunks"
+    say: "A file version is an ordered list of content-addressed chunks, around four megabytes each, named by their hash. Metadata lives in a relational database; chunk bytes live in S3. Each user has a change log with a sequence number that devices sync from."
+    points: ["Content-addressed chunks", "Metadata in Postgres, bytes in S3", "Per-user change log"]
+  - phase: high_level
+    title: "Metadata service plus blob store"
+    say: "Clients talk to a metadata service through a load balancer for init, commit and the change feed, and upload or download chunks directly from S3 with presigned URLs, through a CDN for downloads. Commits write Postgres and publish to Kafka; a notifier tells the user's other devices to pull changes."
+    points: ["Metadata service + Postgres", "Direct-to-S3 with presigned URLs", "Kafka → notify other devices"]
+    reveal: [devices, cdn, blobs, lb, meta, meta_db, replicas, events, notifier, push]
+  - phase: deep_dive
+    title: "Chunks, sync and conflicts"
+    say: "Three deep dives: chunked resumable uploads with dedup, how other devices learn about changes quickly, and what happens when two devices edit the same file."
+    points: ["Chunking + dedup", "Change feed + notifications", "Conflict copies"]
+  - phase: tradeoffs
+    title: "Wrap up"
+    say: "Chunking adds client complexity but gives resumable uploads, dedup and delta sync. Long-poll notifications are simpler than WebSockets but hold a connection per device. And on conflicts I keep both copies rather than silently merging."
+    points: ["Chunking: complexity for resumability", "Notify then pull", "Never silently overwrite"]
+deep_dives:
+  - id: chunked-upload
+    title: "Uploading huge files"
+    question: "How do you upload a 50 GB file over a flaky connection?"
+    asks: ["What if the upload fails halfway?", "How do you make uploads resumable?", "How do you avoid storing the same file twice?"]
+    answer: "The client splits the file into roughly four megabyte chunks and hashes each one. Init sends the list of hashes; the server answers with the chunks it doesn't already have and a presigned URL for each. The client uploads those directly to S3, in parallel, retrying any that fail, and finally commits. A dropped connection only loses the chunk in flight, and identical chunks across users are stored once."
+    points: ["~4 MB chunks, hashed", "Upload only missing chunks", "Direct to S3, retry per chunk", "Dedup by hash"]
+    options:
+      - { level: bad, idea: "One POST with the whole file through the API servers", why: "Ties up servers for hours, and any failure restarts the upload from zero." }
+      - { level: good, idea: "S3 multipart upload with presigned URLs", why: "Resumable and off our servers, but no dedup or delta sync across versions." }
+      - { level: great, idea: "Content-addressed chunks with a missing-chunks handshake", why: "Resumable, deduplicated, and a small edit only re-uploads the chunks that changed." }
+  - id: sync
+    title: "Syncing to other devices"
+    question: "I save a file on my laptop. How does my phone find out within a few seconds?"
+    asks: ["How does sync work across devices?", "How do clients learn about changes?", "Do clients poll for changes?"]
+    answer: "Every commit appends to the user's change log with a sequence number. Each device keeps the last sequence it saw and asks for changes since then. To make it fast, devices hold a long-poll or WebSocket to a notifier; when a commit lands, Kafka delivers the event and the notifier tells that user's online devices to pull. Offline devices just catch up from their cursor when they reconnect."
+    points: ["Per-user change log + cursor", "Notify, then pull", "Offline devices catch up from cursor"]
+    options:
+      - { level: bad, idea: "Every device polls every few seconds", why: "Billions of empty requests for the rare change." }
+      - { level: good, idea: "Push full file changes over WebSockets", why: "Fast, but a device that was offline misses pushes and has no way to recover." }
+      - { level: great, idea: "Change log with cursors, plus a lightweight 'something changed' push", why: "Fast when online, correct after being offline, and pushes carry no data to get wrong." }
+  - id: conflicts
+    title: "Edit conflicts"
+    question: "I edit the same file offline on two devices. What happens when both come online?"
+    asks: ["How do you handle conflicting edits?", "Two devices change the same file, which one wins?"]
+    answer: "Commit carries the base version the edit started from. The first device's commit succeeds and bumps the version. The second commit's base version is stale, so the server rejects it with a conflict, and the client saves its copy as a 'conflicted copy' next to the original instead of overwriting. Nothing is lost, and the user decides."
+    points: ["Commit carries base_version", "Stale base → 409", "Keep a conflicted copy"]
+    options:
+      - { level: bad, idea: "Last write wins", why: "Silently throws away someone's work." }
+      - { level: good, idea: "Lock the file while someone edits it", why: "Doesn't work offline, and locks get stuck." }
+      - { level: great, idea: "Optimistic versioning with conflicted copies", why: "Works offline, never loses data, and the common no-conflict case costs nothing." }
+rubric:
+  requirements: ["Upload / download / sync / share", "Huge files, flaky networks", "Durability above all"]
+  estimation: ["~5k metadata writes/s", "Exabytes stored", "Bytes bypass our servers"]
+  api: ["Presigned URLs", "Only missing chunks", "Commit with base_version", "Changes since cursor"]
+  data_model: ["Content-addressed chunks", "Metadata in Postgres, bytes in S3", "Per-user change log"]
+  high_level: ["Metadata service + Postgres", "Direct-to-S3 with presigned URLs", "Kafka → notify other devices"]
+  deep_dive: ["Chunking + dedup", "Change feed + notifications", "Conflict copies"]
+  tradeoffs: ["Chunking: complexity for resumability", "Notify then pull", "Never silently overwrite"]
+pitfalls:
+  - "Sending file bytes through the application servers."
+  - "Uploading whole files instead of chunks."
+  - "Last-write-wins on conflicts."
+  - "Polling for sync without a cursor."
+levels:
+  mid: "Upload and download through presigned URLs, metadata in a database, some form of sync."
+  senior: "Chunked, resumable uploads with dedup, a change log with cursors, and conflict handling with versions."
+  staff: "Delta sync at the chunk level, cost of bandwidth and storage tiers, and how sharing permissions propagate through folders."
+reference:
+  blocks:
+    - ["devices", "client", 0, 0, {"label": "Desktop + mobile clients", "rps": 20000, "readRatio": 0.8}]
+    - ["cdn", "cdn", 260, 0, {"label": "Download CDN", "tech": "CloudFront signed URLs", "note": "Popular shared files at the edge", "hitRate": 0.3}]
+    - ["blobs","object_storage",520,0,{"label":"Chunk store","tech":"S3, key = chunk hash","note":"Chunks uploaded and downloaded directly","replicas":2}]
+    - ["lb", "load_balancer", 260, 150, {"label": "API LB (L7)", "tech": "AWS ALB", "note": "Metadata API only"}]
+    - ["meta","service",520,150,{"label":"Metadata service","tech":"Go service","note":"Init, commit, change feed","replicas":34}]
+    - ["meta_db","database",780,0,{"label":"Metadata DB","tech":"Postgres, sharded by user_id","note":"Files, versions, chunks, change log","replicas":4}]
+    - ["replicas","read_replica",780,150,{"label":"Read replicas","tech":"Postgres replicas","note":"File listings and change feed reads","replicas":5}]
+    - ["events", "queue", 780, 300, {"label": "file-changes", "tech": "Kafka, key = user_id", "note": "One event per commit"}]
+    - ["notifier","worker",1040,0,{"label":"Change notifier","tech":"Go consumer group","note":"Finds the user's online devices","replicas":14}]
+    - ["push","service",260,300,{"label":"Notification gateways","tech":"Long-poll / WebSocket servers","note":"Hold one connection per online device","replicas":7}]
+  arrows:
+    - ["devices", "cdn", "reads", "GET chunk (presigned)"]
+    - ["cdn", "blobs", "miss: fetch chunk"]
+    - ["devices", "lb", "HTTPS metadata API"]
+    - ["lb", "meta", "init, commit, /changes"]
+    - ["meta", "meta_db", "writes", "txn: version + change log"]
+    - ["meta", "replicas", "reads", "listings, changes since cursor"]
+    - ["meta", "events", "writes", "publish commit (key user_id)"]
+    - ["events", "notifier", "consumer group"]
+    - ["notifier", "push", "push", "'changed' ping to user's devices"]
+# How to defend each block when the interviewer points at it.
+defend:
+  cdn: {"why": "Downloads of shared files go through the edge, so a popular link doesn't hammer S3 or cost origin bandwidth.", "alternatives": ["Serve straight from S3 presigned URLs for private files."], "questions": [{"q": "Can the CDN cache private files?", "a": "Only with signed URLs that expire, so a link stops working when access is revoked; most private files are fetched once and skip the cache."}]}
+  blobs: {"why": "S3 gives eleven nines of durability, unlimited size, and presigned URLs so clients upload and download without our servers in the path.", "alternatives": ["GCS or Azure Blob; our own store like Dropbox's Magic Pocket at extreme scale."], "questions": [{"q": "How do you delete a chunk shared by many files?", "a": "Reference counts per chunk; a background job deletes chunks whose count hits zero after a grace period."}]}
+  lb: {"why": "Routes the small metadata calls; file bytes never pass through it.", "alternatives": ["Envoy or NGINX."], "questions": [{"q": "Why not upload through the API?", "a": "A 50 GB upload would hold a server for hours; presigned URLs move that to S3, which scales without us."}]}
+  meta: {"why": "Owns the upload handshake, version commits with conflict checks, and the change feed.", "alternatives": [], "questions": [{"q": "How does init know which chunks are missing?", "a": "It looks up each hash in the chunks table and returns presigned URLs only for the ones not present."}]}
+  meta_db: {"why": "Versions, sharing and the change log need transactions, so Postgres, sharded by user so a user's files and changes stay together.", "alternatives": ["DynamoDB keyed by user, or Spanner for global consistency."], "questions": [{"q": "Shared folders cross users; how does sharding work?", "a": "A shared folder lives on its owner's shard; members' change logs get an entry pointing at it, written in the same flow."}]}
+  replicas: {"why": "Listings and change-feed reads dominate and can lag a moment, so they go to replicas.", "alternatives": [], "questions": [{"q": "A device commits, then reads its own change?", "a": "Reads right after a write go to the primary for that user, or carry the version and retry until the replica has it."}]}
+  events: {"why": "Every commit becomes one event, keyed by user so a user's changes stay in order.", "alternatives": ["SNS/SQS; Redis Streams at smaller scale."], "questions": [{"q": "Why not notify devices from the commit request?", "a": "Decoupling keeps commits fast and lets other consumers, like search indexing or virus scanning, read the same events."}]}
+  notifier: {"why": "Turns a commit event into a ping for each of the user's online devices.", "alternatives": [], "questions": [{"q": "How does it find the right gateway?", "a": "A Redis map from device to gateway, updated when devices connect."}]}
+  push: {"why": "Holds a cheap long-poll or WebSocket per online device and relays 'something changed' pings.", "alternatives": ["Mobile push (APNs/FCM) for phones in the background."], "questions": [{"q": "A gateway dies?", "a": "Devices reconnect to another one and pull changes since their cursor, so nothing is missed."}]}

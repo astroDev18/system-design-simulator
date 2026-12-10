@@ -1,0 +1,146 @@
+id: strava
+title: "Fitness activity tracking (Strava)"
+difficulty: medium
+tags: ["geospatial", "writes"]
+names: ["strava", "nike run club", "runkeeper", "garmin connect"]
+keywords: ["run", "runs", "ride", "activity", "activities", "gps", "workout", "route", "distance", "pace", "leaderboard"]
+prompt: "Design an app where athletes record runs and rides with GPS, see stats during and after, share activities with friends, and compare times on popular segments."
+patterns: ["concept-geospatial", "pattern-scaling-writes", "pattern-long-running-tasks"]
+core_entities:
+  - "User / athlete"
+  - "Activity: type, start, distance, duration, polyline"
+  - "GPS point: lat, lng, time (many per activity)"
+  - "Segment: a stretch of road with a leaderboard"
+  - "Effort: an athlete's time on a segment"
+requirements:
+  functional:
+    - "Record an activity with GPS, even offline."
+    - "See distance, pace and route during and after."
+    - "Share activities to friends' feeds."
+    - "Segment leaderboards."
+  non_functional:
+    - "Recording works without network; nothing is lost."
+    - "Uploads of long activities are reliable."
+    - "Feeds and stats are read-heavy."
+    - "Segment matching can take a minute after upload."
+  out_of_scope:
+    - "Live tracking for spectators, training plans, payments."
+estimates:
+  - { label: "Activities", value: "~10M activities/day ≈ 120 uploads/s, each ~1 point/s for an hour ≈ 3,600 points" }
+  - { label: "Points", value: "~36B GPS points/day if stored raw; compress to polylines" }
+  - { label: "Reads", value: "~50M DAU browsing feeds ≈ 5k reads/s" }
+api:
+  - "POST /activities (upload completed activity file, Idempotency-Key = device activity id)"
+  - "GET /activities/{id} → stats + polyline"
+  - "GET /feed?cursor"
+  - "GET /segments/{id}/leaderboard"
+data_model:
+  - "activities: id, user_id, type, started_at, distance, duration, polyline_key, client_id UNIQUE"
+  - "raw GPS tracks: compressed file in S3 per activity"
+  - "segments: id, polyline, bounding box; efforts: segment_id, user_id, elapsed, activity_id"
+  - "segment leaderboards: Redis sorted set per segment"
+steps:
+  - phase: requirements
+    title: "Record, view, share, compete"
+    say: "Record activities with GPS even offline, view stats and routes, share to friends, and compare on segments. The core constraints are offline-first recording that never loses data, and heavy post-processing like segment matching that can be asynchronous."
+    points: ["Offline recording", "Async processing", "Read-heavy feeds"]
+  - phase: estimation
+    title: "Many points, few uploads"
+    say: "About a hundred and twenty uploads a second, but each has thousands of GPS points, tens of billions a day. So tracks are stored compressed as files, not one row per point."
+    points: ["~120 uploads/s", "Thousands of points each", "Tracks as compressed files"]
+  - phase: api
+    title: "Upload the finished activity"
+    say: "The phone records locally and uploads the whole activity when done, with an idempotency key so a retried upload doesn't create duplicates. Reads are activity details, feed and segment leaderboards."
+    points: ["Record locally, upload at end", "Idempotent upload", "Feed + leaderboards"]
+  - phase: data_model
+    title: "Summary rows, track files"
+    say: "An activity row holds the summary stats; the full GPS track is a compressed file in S3. Segments are stored polylines with bounding boxes; efforts link activities to segments with times."
+    points: ["Summary in DB", "Track file in S3", "Efforts per segment"]
+  - phase: high_level
+    title: "Upload, then process"
+    say: "The activity service stores the track in S3 and the summary in the database, then publishes an event. Processing workers compute stats, match segments, write efforts and update leaderboards; a fan-out step adds the activity to followers' feeds."
+    points: ["Store then publish", "Segment-matching workers", "Feed fan-out"]
+    reveal: [athletes, lb, api, cache, db, tracks, events, processors]
+  - phase: deep_dive
+    title: "Offline recording, segment matching, leaderboards"
+    say: "Deep dives: offline recording and reliable upload, matching activities to segments, and segment leaderboards."
+    points: ["Local-first + idempotent upload", "Bounding-box prefilter", "Sorted sets"]
+  - phase: tradeoffs
+    title: "Wrap up"
+    say: "Uploading at the end means no live tracking, in exchange for reliability and battery. Segment results show up a little after upload. And storing tracks as files makes them cheap but not queryable point by point."
+    points: ["No live tracking by default", "Async segment results", "Files over rows"]
+deep_dives:
+  - id: offline
+    title: "Offline recording and reliable upload"
+    question: "I run for two hours in the mountains with no signal. How do you make sure the activity isn't lost?"
+    asks: ["What if the phone has no connection during the run?", "How do you upload GPS data reliably?"]
+    answer: "Recording is entirely local: the app samples GPS about once a second, computes live stats on the phone, and writes points to local storage continuously so even an app crash keeps them. When the activity ends and there's network, it uploads the compressed file with the device's activity id as an idempotency key, and retries with backoff until the server acknowledges. A duplicate retry returns the existing activity."
+    points: ["Record and compute on device", "Persist points continuously", "Idempotent upload with retries"]
+    options:
+      - { level: bad, idea: "Stream every GPS point to the server live", why: "Loses data without signal and drains the battery." }
+      - { level: good, idea: "Buffer in memory and upload at the end", why: "Works until the app is killed mid-run." }
+      - { level: great, idea: "Persist locally as you go, idempotent upload with retries", why: "Survives no signal and crashes, and retries never duplicate." }
+  - id: segments
+    title: "Matching activities to segments"
+    question: "How do you find which popular segments an uploaded ride went through?"
+    asks: ["How does segment matching work?", "How do you compare an activity to thousands of segments?"]
+    answer: "First a cheap spatial prefilter: segments are indexed by bounding box or geohash cells, so we only consider segments whose box intersects the activity's route. Then for each candidate, check that the track passes near the start, follows the segment's path within some tolerance, and reaches the end, and compute the elapsed time between those points. This runs in async workers after upload."
+    points: ["Spatial index prefilter", "Check start, path, end within tolerance", "Compute elapsed time", "Async after upload"]
+    options:
+      - { level: bad, idea: "Compare every activity against every segment", why: "Millions of segments times every upload." }
+      - { level: good, idea: "Prefilter by the activity's city or region", why: "Smaller, but cities still have tens of thousands of segments." }
+      - { level: great, idea: "Bounding-box or geohash index, then precise path matching", why: "Only a handful of precise checks per activity." }
+  - id: segment-board
+    title: "Segment leaderboards"
+    question: "How do you show the fastest times on a segment, and where I rank?"
+    asks: ["How do you rank efforts on a segment?", "How do you show my best time?"]
+    answer: "Efforts are stored in the database, and each segment has a Redis sorted set of each athlete's best time. When a new effort is faster than the athlete's best, update the set. Top-ten and 'my rank' are then logarithmic lookups. Filtered boards like 'this year' or 'women' are separate sets or computed from the database for less popular segments."
+    points: ["Best time per athlete", "Sorted set per segment", "Separate sets for filters"]
+    options:
+      - { level: bad, idea: "Query all efforts and sort on every view", why: "Popular segments have millions of efforts." }
+      - { level: good, idea: "Materialized leaderboard table refreshed periodically", why: "Works, but new PRs don't show for a while." }
+      - { level: great, idea: "Sorted set of best times updated on each new effort", why: "Instant updates and fast rank lookups." }
+rubric:
+  requirements: ["Offline recording", "Async processing", "Read-heavy feeds"]
+  estimation: ["~120 uploads/s", "Thousands of points each", "Tracks as compressed files"]
+  api: ["Record locally, upload at end", "Idempotent upload", "Feed + leaderboards"]
+  data_model: ["Summary in DB", "Track file in S3", "Efforts per segment"]
+  high_level: ["Store then publish", "Segment-matching workers", "Feed fan-out"]
+  deep_dive: ["Local-first + idempotent upload", "Bounding-box prefilter", "Sorted sets"]
+  tradeoffs: ["No live tracking by default", "Async segment results", "Files over rows"]
+pitfalls:
+  - "Streaming every GPS point live by default."
+  - "One database row per GPS point."
+  - "Matching every activity against every segment."
+levels:
+  mid: "Upload activities, store tracks, show stats and a feed."
+  senior: "Offline-first recording with idempotent uploads, tracks as files, spatially prefiltered segment matching, sorted-set leaderboards."
+  staff: "Optional live tracking, privacy zones around home, and cost of storing raw tracks long term."
+reference:
+  blocks:
+    - ["athletes", "client", 0, 0, {"label": "Athletes (app)", "rps": 6000, "readRatio": 0.95}]
+    - ["lb", "load_balancer", 260, 0, {"label": "API LB (L7)", "tech": "AWS ALB"}]
+    - ["api","service",520,0,{"label":"Activity service","tech":"Go service","note":"Uploads, details, feed, leaderboards","replicas":10}]
+    - ["cache", "cache", 780, 0, {"label": "Feeds + leaderboards", "tech": "Redis (sorted sets)", "hitRate": 0.85}]
+    - ["db", "database", 1300, 0, {"label": "Activities DB", "tech": "Postgres, sharded by user_id", "note": "Summaries, efforts"}]
+    - ["tracks", "object_storage", 780, 150, {"label": "GPS tracks", "tech": "S3 (compressed FIT/polyline)"}]
+    - ["events", "queue", 780, 300, {"label": "activity-uploaded", "tech": "Kafka"}]
+    - ["processors", "worker", 1040, 0, {"label": "Activity processors", "tech": "Go workers + PostGIS", "note": "Stats, segment matching, feed fan-out"}]
+  arrows:
+    - ["athletes", "lb", "HTTPS uploads + reads"]
+    - ["lb", "api", "/activities, /feed, /segments"]
+    - ["api", "cache", "GET feed, ZRANGE segment board"]
+    - ["api", "db", "insert activity summary, reads"]
+    - ["api", "tracks", "writes", "PUT compressed track"]
+    - ["api", "events", "writes", "publish activity uploaded"]
+    - ["events", "processors", "consumer group"]
+    - ["processors", "db", "write efforts + stats"]
+# How to defend each block when the interviewer points at it.
+defend:
+  lb: {"why": "One entry for app uploads and reads.", "alternatives": ["Envoy."], "questions": [{"q": "Big uploads through the LB?", "a": "A two-hour activity is a few hundred KB compressed, so it's fine; huge files could use presigned S3 uploads."}]}
+  api: {"why": "Accepts idempotent uploads, stores the track and summary, and serves feeds and leaderboards.", "alternatives": [], "questions": [{"q": "How is the upload made idempotent?", "a": "A unique constraint on the device's activity id; a retry finds the existing row and returns it."}]}
+  cache: {"why": "Feeds and segment leaderboards are read constantly and fit sorted sets.", "alternatives": [], "questions": [{"q": "Leaderboard lost from Redis?", "a": "Rebuild from the efforts table, best per athlete."}]}
+  db: {"why": "Activity summaries and efforts are relational and queried by user and segment.", "alternatives": ["Cassandra for activities at very large scale."], "questions": [{"q": "Why shard by user?", "a": "Most reads are 'my activities' and 'this activity'; segment boards come from Redis, not cross-shard queries."}]}
+  tracks: {"why": "Thousands of points per activity are stored as one compressed file, far cheaper than rows.", "alternatives": [], "questions": [{"q": "Can you still query routes?", "a": "The simplified polyline is in the database for maps; the raw file is for reprocessing."}]}
+  events: {"why": "Upload events decouple the fast upload from slow processing.", "alternatives": ["SQS."], "questions": [{"q": "Why not process inline?", "a": "Segment matching can take seconds; the athlete shouldn't wait on it."}]}
+  processors: {"why": "Compute stats, match segments, write efforts, update boards and fan out to feeds.", "alternatives": [], "questions": [{"q": "Processing falls behind after a big race day?", "a": "Add consumers; results arrive a bit later, but uploads are already safe."}]}

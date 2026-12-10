@@ -1,0 +1,148 @@
+id: youtube
+title: "Video upload and streaming (YouTube)"
+difficulty: medium
+tags: ["large blobs", "streaming"]
+names: ["youtube", "vimeo", "netflix", "twitch vod", "tiktok"]
+keywords: ["video", "videos", "upload", "stream", "streaming", "watch", "transcode", "encode", "playback", "views"]
+prompt: "Design a service where creators upload videos and viewers watch them smoothly on any device and connection."
+patterns: ["pattern-large-blobs", "pattern-long-running-tasks", "pattern-scaling-reads"]
+core_entities:
+  - "User / channel"
+  - "Video: metadata (title, owner, status, duration)"
+  - "Rendition: one resolution/bitrate of a video"
+  - "Segment: a few seconds of a rendition"
+  - "Manifest: the HLS/DASH playlist listing segments"
+requirements:
+  functional:
+    - "Upload a video."
+    - "Watch a video, adapting quality to the connection."
+    - "See video metadata (title, views)."
+  non_functional:
+    - "Playback starts fast and rarely rebuffers."
+    - "Uploads of many GB resume after failures."
+    - "Watching is ~100x more common than uploading; scale reads at the edge."
+    - "Processing can take minutes; that's fine."
+  out_of_scope:
+    - "Recommendations, comments, live streaming, ads."
+estimates:
+  - { label: "Uploads", value: "~500 hours of video per minute ≈ a few uploads per second, each GBs" }
+  - { label: "Views", value: "~1B views/day ≈ 12k starts/s, each streaming for minutes" }
+  - { label: "Egress", value: "Petabytes per day: the CDN carries almost all of it" }
+api:
+  - "POST /videos {title} → video_id + presigned multipart upload URLs"
+  - "POST /videos/{id}/complete → status: processing"
+  - "GET /videos/{id} → metadata + manifest URL"
+  - "GET <cdn>/videos/{id}/master.m3u8, then segments"
+data_model:
+  - "videos: id, owner_id, title, status (uploading|processing|ready|failed), duration"
+  - "renditions: video_id, resolution, bitrate, manifest_key"
+  - "Segments and manifests in S3 under videos/{id}/{rendition}/"
+  - "view counts: aggregated asynchronously, not a row update per view"
+steps:
+  - phase: requirements
+    title: "Upload, process, watch"
+    say: "Creators upload; viewers watch on any device and network. The shape: uploads are rare and huge, watching is constant and huge, and processing in between is slow but can be asynchronous."
+    points: ["Upload / watch / metadata", "Adaptive quality", "Processing is async"]
+  - phase: estimation
+    title: "Egress dominates"
+    say: "A few uploads a second, but a billion views a day, about twelve thousand playback starts a second, each pulling megabits for minutes. That's petabytes of egress a day, so the CDN is the system; our origin must almost never serve video bytes."
+    points: ["Few uploads/s", "~12k starts/s", "PB/day via CDN"]
+  - phase: api
+    title: "Presigned upload, manifest playback"
+    say: "Upload is presigned multipart straight to S3, then a complete call that starts processing. Playback fetches metadata and a manifest URL; the player then pulls an HLS or DASH manifest and segments from the CDN."
+    points: ["Multipart presigned upload", "complete → processing", "HLS/DASH manifest"]
+  - phase: data_model
+    title: "Renditions and segments"
+    say: "A video row with a status. Processing produces several renditions, from 240p to 4K, each cut into segments of a few seconds plus a manifest, all stored in S3. View counts are aggregated, not updated per view."
+    points: ["Status state machine", "Renditions × segments", "Aggregated view counts"]
+  - phase: high_level
+    title: "Upload path, processing pipeline, CDN playback"
+    say: "The upload service hands out presigned URLs; raw files land in S3. Completing an upload enqueues a job on Kafka; transcoding workers split the video, encode renditions in parallel, write segments and manifests to S3, and mark the video ready. Viewers get metadata from the video service with a cache and stream segments from the CDN."
+    points: ["Raw → S3 → Kafka job", "Parallel transcoding workers", "CDN serves segments"]
+    reveal: [viewers, cdn, lb, video_svc, meta_cache, meta_db, store, jobs, transcoders]
+  - phase: deep_dive
+    title: "Transcoding, adaptive streaming, and hot videos"
+    say: "Deep dives: making transcoding fast and reliable, how adaptive bitrate streaming works, and serving a viral video."
+    points: ["Split, encode in parallel, stitch", "ABR via manifests", "CDN for the long tail and viral"]
+  - phase: tradeoffs
+    title: "Wrap up"
+    say: "We store many renditions, trading storage for smooth playback. Processing is async, so a new video takes minutes to appear. And view counts are eventually consistent to avoid a hot row on viral videos."
+    points: ["Storage for smoothness", "Minutes to ready", "Approximate live view counts"]
+deep_dives:
+  - id: transcode
+    title: "Transcoding pipeline"
+    question: "A two-hour 4K video is uploaded. How do you get it watchable quickly and reliably?"
+    asks: ["How does video processing work?", "How do you transcode videos at scale?", "What happens after the upload finishes?"]
+    answer: "Split the raw file into chunks of a few seconds at keyframes, then fan out encode tasks, one per chunk per rendition, across a worker fleet. Each task writes its segments to S3 and records completion; when all tasks for a rendition finish, write its manifest. A DAG orchestrator or a job table tracks progress and retries failed tasks, so a two-hour video takes minutes, and a crashed worker only redoes one chunk."
+    points: ["Split at keyframes", "Fan out chunk × rendition", "Track tasks, retry failures", "Manifest when complete"]
+    options:
+      - { level: bad, idea: "One worker encodes the whole file sequentially", why: "Hours per video, and a crash restarts from zero." }
+      - { level: good, idea: "One job per rendition in parallel", why: "Faster, but each rendition is still one long job." }
+      - { level: great, idea: "Chunk × rendition tasks orchestrated as a DAG", why: "Massively parallel, small retries, and the low resolutions can go live first." }
+  - id: abr
+    title: "Adaptive bitrate streaming"
+    question: "How does playback stay smooth when a viewer's bandwidth keeps changing?"
+    asks: ["How does adaptive streaming work?", "What's HLS?", "How do you pick the video quality?"]
+    answer: "Each rendition is cut into two-to-six-second segments, and a master manifest lists the renditions with their bitrates. The player measures throughput and buffer, and for every next segment picks the rendition that fits. Because segments of every rendition line up, it can switch quality between segments without a stall. The server just serves static files."
+    points: ["Segments of a few seconds", "Master manifest of renditions", "Player picks per segment"]
+    options:
+      - { level: bad, idea: "Stream one big MP4 file", why: "Can't change quality, and a slow connection stalls." }
+      - { level: good, idea: "Let the user pick a quality", why: "Better, but people pick wrong and the network changes mid-video." }
+      - { level: great, idea: "HLS/DASH with aligned segments and player-side ABR", why: "Smooth, automatic, and served as static files from a CDN." }
+  - id: viral
+    title: "Serving a viral video"
+    question: "One video goes viral and gets ten million views in an hour. What breaks?"
+    asks: ["How do you handle a hot video?", "How do you scale video delivery?"]
+    answer: "Segments are static and immutable, so the CDN caches them aggressively at the edge with long TTLs, and the origin only sees the first fetch per edge, ideally through an origin shield. Metadata comes from a cache. The one thing that would break is counting views with a row update per view, so views go to a stream and are aggregated."
+    points: ["Immutable segments, long TTL", "Origin shield", "Views aggregated, not per-row updates"]
+    options:
+      - { level: bad, idea: "Serve from our own servers and add more", why: "Egress costs and bandwidth explode." }
+      - { level: good, idea: "CDN in front", why: "Handles most of it, but every edge misses on the origin at once." }
+      - { level: great, idea: "CDN with an origin shield, immutable segments and async view counting", why: "The origin sees a handful of requests per segment and counters never contend." }
+rubric:
+  requirements: ["Upload / watch / metadata", "Adaptive quality", "Processing is async"]
+  estimation: ["Few uploads/s", "~12k starts/s", "PB/day via CDN"]
+  api: ["Multipart presigned upload", "complete → processing", "HLS/DASH manifest"]
+  data_model: ["Status state machine", "Renditions × segments", "Aggregated view counts"]
+  high_level: ["Raw → S3 → Kafka job", "Parallel transcoding workers", "CDN serves segments"]
+  deep_dive: ["Split, encode in parallel, stitch", "ABR via manifests", "CDN for the long tail and viral"]
+  tradeoffs: ["Storage for smoothness", "Minutes to ready", "Approximate live view counts"]
+pitfalls:
+  - "Serving video bytes from app servers."
+  - "Transcoding a whole file on one machine."
+  - "Incrementing a view count row on every view."
+levels:
+  mid: "Upload to object storage, a transcoding step, playback through a CDN."
+  senior: "Chunked parallel transcoding with retries, HLS/DASH adaptive streaming, and async view counting."
+  staff: "Encoding ladders per content, storage tiering for the long tail, and cost of egress versus encoding."
+reference:
+  blocks:
+    - ["viewers", "client", 0, 0, {"label": "Viewers + creators", "rps": 15000, "readRatio": 0.98}]
+    - ["cdn", "cdn", 260, 0, {"label": "Video CDN", "tech": "Akamai / CloudFront + origin shield", "note": "Segments and manifests", "hitRate": 0.97}]
+    - ["lb", "load_balancer", 260, 150, {"label": "API LB (L7)", "tech": "Envoy", "note": "Metadata and upload API"}]
+    - ["video_svc","service",520,0,{"label":"Video service","tech":"Go service","note":"Metadata, presigned uploads, complete","replicas":25}]
+    - ["meta_cache", "cache", 780, 0, {"label": "Metadata cache", "tech": "Redis", "hitRate": 0.9}]
+    - ["meta_db", "database", 780, 150, {"label": "Video metadata", "tech": "Postgres (or Vitess at scale)", "note": "Videos and renditions"}]
+    - ["store", "object_storage", 1300, 0, {"label": "Video store", "tech": "S3: raw uploads, segments, manifests", "note": "Origin behind the CDN"}]
+    - ["jobs", "queue", 780, 300, {"label": "transcode-jobs", "tech": "Kafka", "note": "One job per completed upload"}]
+    - ["transcoders", "worker", 1040, 0, {"label": "Transcoding workers", "tech": "FFmpeg on spot instances", "note": "Chunk × rendition tasks"}]
+  arrows:
+    - ["viewers", "cdn", "reads", "HLS manifest + segments"]
+    - ["cdn", "store", "miss via shield: fetch segment"]
+    - ["viewers", "lb", "HTTPS /videos API + uploads"]
+    - ["lb", "video_svc", "/videos"]
+    - ["video_svc", "meta_cache", "GET video:{id}"]
+    - ["video_svc", "meta_db", "metadata reads and status writes"]
+    - ["video_svc", "jobs", "writes", "enqueue transcode on complete"]
+    - ["jobs", "transcoders", "consumer group"]
+    - ["transcoders", "store", "write segments + manifests"]
+# How to defend each block when the interviewer points at it.
+defend:
+  cdn: {"why": "Video egress is petabytes a day; the CDN serves almost every byte from the edge, with an origin shield so a miss storm reaches S3 once.", "alternatives": ["Multi-CDN for cost and resilience; Netflix-style appliances inside ISPs."], "questions": [{"q": "What's an origin shield?", "a": "A mid-tier cache that all edges fetch through, so a new segment is pulled from S3 once rather than once per edge."}]}
+  lb: {"why": "Routes metadata and upload-control calls; never video bytes.", "alternatives": ["AWS ALB."], "questions": [{"q": "Do uploads go through the LB?", "a": "No, only the control calls; bytes go straight to S3 with presigned multipart URLs."}]}
+  video_svc: {"why": "Hands out presigned upload URLs, starts processing on complete, and serves metadata with the manifest URL.", "alternatives": [], "questions": [{"q": "How does a player know the video is ready?", "a": "Status moves to ready when the transcoders finish; until then the page shows processing, and low resolutions can be marked ready first."}]}
+  meta_cache: {"why": "Video pages are read millions of times per edit, so metadata is cached.", "alternatives": ["Memcached."], "questions": [{"q": "View counts in the cache?", "a": "Approximate counts are refreshed from the aggregator every few seconds; they don't need to be exact live."}]}
+  meta_db: {"why": "Videos, renditions and status are small relational data.", "alternatives": ["Cassandra or DynamoDB keyed by video id at YouTube scale."], "questions": [{"q": "How do you shard it?", "a": "By video id; channel pages use a secondary index or a separate table keyed by channel."}]}
+  store: {"why": "Raw uploads, every segment and every manifest live in S3; it's the CDN's origin.", "alternatives": ["GCS; cold tiers like S3 Glacier for old raw files."], "questions": [{"q": "Do you keep the raw upload?", "a": "Yes, in a cheap tier, so we can re-encode with better codecs later."}]}
+  jobs: {"why": "Completing an upload enqueues a transcode job, decoupling upload from slow processing.", "alternatives": ["SQS or a workflow engine like Temporal for the DAG."], "questions": [{"q": "What if a job keeps failing?", "a": "Retry with backoff, then park it in a dead-letter queue and mark the video failed with a reason."}]}
+  transcoders: {"why": "Split, encode and package renditions in parallel, writing segments straight to S3.", "alternatives": ["AWS Elemental MediaConvert as a managed service."], "questions": [{"q": "How do you keep costs down?", "a": "Spot instances, because tasks are small and retryable, and a smaller encoding ladder for videos that get few views."}]}

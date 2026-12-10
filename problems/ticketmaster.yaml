@@ -1,0 +1,162 @@
+id: ticketmaster
+title: "Ticket booking (Ticketmaster)"
+difficulty: medium
+tags: ["contention", "read-heavy", "spiky traffic"]
+names: ["ticketmaster", "stubhub", "seatgeek", "eventbrite", "bookmyshow"]
+keywords: ["tickets", "ticket", "concert", "concerts", "seats", "seat", "venue", "events", "booking", "book", "theater", "theaters"]
+prompt: "Design a service where people browse and search live events, pick seats on a venue map, and buy tickets, including on-sales where millions of fans arrive at once for a few thousand seats."
+patterns: ["pattern-contention", "pattern-scaling-reads", "tech-elasticsearch"]
+core_entities:
+  - "Event: a show at a venue on a date (performer, venue, time)"
+  - "Venue: the seat map and sections"
+  - "Ticket: one seat for one event, with a status (available, held, sold) and price"
+  - "Booking: a user's purchase of one or more tickets, with payment status"
+  - "User"
+requirements:
+  functional:
+    - "View an event and its seat map with what's available."
+    - "Search events by keyword, performer, location and date."
+    - "Book tickets: hold seats while paying, then confirm."
+    - "See my bookings."
+  non_functional:
+    - "Never sell the same seat twice (strong consistency on booking)."
+    - "Browsing and search stay fast and available; a few seconds of staleness is fine."
+    - "Survive on-sales: 10-100x normal traffic on one event for a few minutes."
+    - "Read-heavy, roughly 100 views per purchase."
+  out_of_scope:
+    - "Admin tools for creating events, dynamic pricing internals, resale, refunds (say where they'd plug in)."
+estimates:
+  - { label: "Events", value: "~100k live events, each up to ~50k seats → ~5B ticket rows over time, ~10M active" }
+  - { label: "Normal traffic", value: "~10M DAU, ~5k reads/s average" }
+  - { label: "On-sale spike", value: "a stadium tour: ~2M fans in the first 10 minutes, ~20k requests/s on one event" }
+  - { label: "Bookings", value: "a 50k-seat show sells out in minutes: ~100-1,000 bookings/s at peak" }
+api:
+  - "GET /events/{id} → event, venue, seat map with availability"
+  - "GET /search?q&location&date&cursor → events"
+  - "POST /bookings/hold {event_id, ticket_ids} → hold_id, expires_at (or 409 seats taken)"
+  - "POST /bookings/{hold_id}/confirm {payment_token} + Idempotency-Key → booking"
+  - "GET /me/bookings"
+data_model:
+  - "events: id, venue_id, performer, starts_at, on_sale_at"
+  - "tickets: id, event_id, seat, price, status (available|held|sold), held_until, booking_id"
+  - "bookings: id, user_id, event_id, status (pending|confirmed|expired), total, idempotency_key UNIQUE"
+  - "search index (Elasticsearch): event documents fed by change data capture"
+steps:
+  - phase: requirements
+    title: "Browse fast, never double sell"
+    say: "The core flows are view an event, search, book, and see my bookings. The hard part is two different needs: browsing is huge and can be a little stale, while booking must never give one seat to two people. And on-sales create sudden spikes on a single event."
+    points: ["View, search, book, my bookings", "Booking is strongly consistent", "On-sale spikes on one event"]
+  - phase: estimation
+    title: "Spiky, not big"
+    say: "Ten million daily users is a few thousand reads a second normally. The number that matters is the on-sale: a couple of million fans in ten minutes on one event, around twenty thousand requests a second, competing for fifty thousand seats. Storage is small; contention and spikes are the problem."
+    points: ["~5k reads/s normally", "~20k req/s on one event at on-sale", "Contention, not storage"]
+  - phase: api
+    title: "Hold, then confirm"
+    say: "Booking is two calls: hold some seats, which returns a hold id and an expiry, then confirm with payment and an idempotency key. Holding first means a fan isn't charged for seats someone else got, and seats come back if they walk away."
+    points: ["Hold returns expiry", "Confirm with Idempotency-Key", "409 when seats are taken"]
+  - phase: data_model
+    title: "Ticket has a status"
+    say: "Each ticket is a row for one seat at one event, with a status of available, held or sold, and a held-until time. Bookings group tickets for a user. Events and venues are mostly static. Search runs on a separate index fed from the database."
+    points: ["Ticket row per seat per event", "Status plus held_until", "Search index fed by CDC"]
+  - phase: high_level
+    title: "Two paths behind one gateway"
+    say: "Fans hit a CDN for event pages and images, then an API gateway. Reads go to the event service, backed by a Redis cache, read replicas and Elasticsearch for search. Bookings go to the booking service, which holds and sells seats in Postgres and charges through Stripe. Changes flow from Postgres through Kafka to update the search index."
+    points: ["CDN + cache + replicas for reads", "Booking service on the Postgres primary", "CDC keeps search in sync"]
+    reveal: [fans, cdn, gateway, event_svc, events_cache, replicas, search, booking_svc, payments, tickets_db]
+  - phase: deep_dive
+    title: "Holds, on-sales and search"
+    say: "Three deep dives. How a seat is held without double selling or locking it forever. How we survive an on-sale with a virtual waiting room. And how search stays fast and in sync."
+    points: ["Conditional hold with expiry", "Virtual waiting room", "Elasticsearch via CDC"]
+    reveal: [waiting_room, cdc, indexer]
+  - phase: tradeoffs
+    title: "Wrap up"
+    say: "Availability on the seat map can be a few seconds stale, so a fan may click a seat that just went; the hold catches it. The waiting room adds a wait for fans but protects booking for everyone. And holds in the database keep one source of truth, at the cost of more writes on the primary during on-sales."
+    points: ["Stale map, exact holds", "Waiting room trades wait for stability", "One source of truth for seats"]
+deep_dives:
+  - id: holds
+    title: "Holding a seat without double selling"
+    question: "Two fans click the same seat at the same moment. And what if someone holds seats and walks away?"
+    answer: "The hold is one conditional update: set status to held and held_until to now plus ten minutes, where status is available or the old hold has expired, for all the chosen seats in one transaction. If fewer rows update than requested, roll back and return 409. Confirm checks the hold is still ours and unexpired, charges, and marks the seats sold. Expired holds need no cleanup job, because the condition treats them as available."
+    points: ["Conditional update in one transaction", "held_until makes holds expire by themselves", "Confirm re-checks the hold"]
+    options:
+      - { level: bad, idea: "Read availability, then insert a booking", why: "Two requests read 'available' at once and both book: a lost update." }
+      - { level: good, idea: "Redis lock per seat with a TTL, then write the database", why: "Works and expires on its own, but two systems can disagree when Redis fails over or the lock expires mid-payment." }
+      - { level: great, idea: "Status and held_until on the ticket row, changed by a conditional update", why: "Atomic in the source of truth, expiry is built in, and nothing extra to keep consistent." }
+  - id: on-sale
+    title: "Surviving an on-sale"
+    question: "Two million fans arrive at 10:00 for one stadium show. What happens to your system?"
+    answer: "I'd put a virtual waiting room in front of booking for hot events. Fans get a place in a queue, kept in Redis as a sorted set by arrival time, and the waiting room admits a few thousand at a time with a signed token that the booking service requires. Admission rate is set by how fast booking can actually complete. Event pages and seat maps are served from the CDN and cache with a short TTL, so the browsing load never reaches the database."
+    points: ["Waiting room admits in batches", "Signed admission token", "Cache event pages aggressively"]
+    options:
+      - { level: bad, idea: "Autoscale the servers", why: "Servers scale, but every request still fights over the same rows; the database and the seats are the limit." }
+      - { level: good, idea: "Rate-limit booking requests per user and cache reads", why: "Protects the database but fans get errors and retry storms." }
+      - { level: great, idea: "Virtual waiting room admitting batches at booking's real throughput", why: "Fair, predictable, and the booking path only sees load it can handle." }
+  - id: search
+    title: "Fast search that stays in sync"
+    question: "How do you make search across events fast, and keep it in sync when events change?"
+    answer: "Search runs on Elasticsearch, not the database: full text on performer and venue, filters on date and location, geo queries for 'near me'. It's fed by change data capture: Postgres changes go through Debezium into Kafka and an indexer updates documents within seconds, so the app never writes to two places. Popular searches are cached at the CDN for a short time."
+    points: ["Elasticsearch for text and geo", "CDC through Kafka keeps it in sync", "Cache popular queries"]
+    options:
+      - { level: bad, idea: "SQL LIKE '%term%' on the events table", why: "Full scans; slow and gets worse with every event." }
+      - { level: good, idea: "Elasticsearch written by the app alongside the database", why: "Fast, but dual writes drift when one of them fails." }
+      - { level: great, idea: "Elasticsearch fed by CDC through Kafka, with popular queries cached", why: "One write path, index catches up in seconds, and replay fixes mistakes." }
+rubric:
+  requirements: ["View, search, book, my bookings", "Booking is strongly consistent", "On-sale spikes on one event"]
+  estimation: ["~5k reads/s normally", "~20k req/s on one event at on-sale", "Contention, not storage"]
+  api: ["Hold returns expiry", "Confirm with Idempotency-Key", "409 when seats are taken"]
+  data_model: ["Ticket row per seat per event", "Status plus held_until", "Search index fed by CDC"]
+  high_level: ["CDN + cache + replicas for reads", "Booking service on the Postgres primary", "CDC keeps search in sync"]
+  deep_dive: ["Conditional hold with expiry", "Virtual waiting room", "Elasticsearch via CDC"]
+  tradeoffs: ["Stale map, exact holds", "Waiting room trades wait for stability", "One source of truth for seats"]
+pitfalls:
+  - "Checking availability and then booking in a separate step."
+  - "Locking seats with no expiry."
+  - "Letting on-sale traffic hit the database directly."
+  - "Searching with LIKE queries on the primary."
+levels:
+  mid: "Gets view, search and booking working end to end and prevents double booking with some prompting."
+  senior: "Drives the hold design with expiry unprompted, handles on-sale spikes with a waiting room or equivalent, and keeps search off the primary."
+  staff: "Reasons about fairness and bots during on-sales, the payment edge cases (charged but hold expired), and how capacity planning sets the admission rate."
+reference:
+  blocks:
+    - ["fans", "client", 0, 0, {"label": "Fans", "rps": 20000, "readRatio": 0.95}]
+    - ["cdn", "cdn", 260, 0, {"label": "CDN", "tech": "CloudFront", "note": "Event pages, seat-map images, popular searches", "hitRate": 0.6}]
+    - ["gateway", "load_balancer", 520, 0, {"label": "API gateway (L7)", "tech": "Envoy", "note": "Auth, rate limits, routes reads vs bookings"}]
+    - ["event_svc","service",780,0,{"label":"Event service","tech":"Go service","note":"Event pages, seat maps, search","replicas":13}]
+    - ["events_cache", "cache", 1040, 0, {"label": "Event cache", "tech": "Redis, TTL 5 s for availability", "hitRate": 0.85}]
+    - ["replicas", "read_replica", 1040, 150, {"label": "Read replicas", "tech": "Postgres streaming replicas"}]
+    - ["search", "database", 1560, 0, {"label": "Search index", "tech": "Elasticsearch", "note": "Text, filters and geo on events"}]
+    - ["waiting_room", "service", 780, 150, {"label": "Virtual waiting room", "tech": "Go + Redis sorted set", "note": "Admits fans in batches with a signed token"}]
+    - ["booking_svc", "service", 1040, 300, {"label": "Booking service", "tech": "Go service", "note": "Hold, confirm, release"}]
+    - ["payments", "service", 1300, 0, {"label": "Payments", "tech": "Stripe (external)", "note": "Charge on confirm"}]
+    - ["tickets_db", "database", 1300, 150, {"label": "Tickets DB (primary)", "tech": "Postgres", "note": "Events, tickets, bookings"}]
+    - ["cdc", "queue", 1560, 150, {"label": "Change stream", "tech": "Debezium → Kafka"}]
+    - ["indexer","worker",1560,300,{"label":"Search indexer","tech":"Kafka consumer","replicas":4}]
+  arrows:
+    - ["fans", "cdn", "HTTPS pages, API"]
+    - ["cdn", "gateway", "misses + bookings"]
+    - ["gateway", "event_svc", "reads", "GET /events, /search"]
+    - ["gateway", "waiting_room", "writes", "POST /bookings (hot events)"]
+    - ["waiting_room", "booking_svc", "admitted requests + token"]
+    - ["event_svc", "events_cache", "GET event:{id} (cache-aside)"]
+    - ["event_svc", "replicas", "miss: event + ticket statuses"]
+    - ["event_svc", "search", "search query"]
+    - ["booking_svc", "tickets_db", "txn: conditional hold / sell"]
+    - ["booking_svc", "payments", "charge on confirm"]
+    - ["tickets_db", "cdc", "WAL changes"]
+    - ["cdc", "indexer", "event changes"]
+    - ["indexer", "search", "upsert event docs"]
+# How to defend each block when the interviewer points at it.
+defend:
+  cdn: {"why": "Event pages and seat-map images are the same for everyone, so the edge serves most browsing and the origin only sees misses and bookings.", "alternatives": ["Fastly or Cloudflare."], "questions": [{"q": "Won't the CDN show sold seats as available?", "a": "Availability is cached only a few seconds and the hold re-checks in the database, so the worst case is a fan clicking a seat that just went and getting a clear 'taken'."}]}
+  gateway: {"why": "One HTTP entry that authenticates, rate-limits per user, and sends reads and bookings to different services so a browsing surge can't starve checkout.", "alternatives": ["AWS API Gateway or Kong."], "questions": [{"q": "Why separate read and booking services?", "a": "Different load and correctness: reads are ~100x and can be stale, bookings are rare and must be exact. Separate pools scale and fail independently."}]}
+  event_svc: {"why": "Serves event pages, seat maps and search, all reads, from cache, replicas and the search index, never the primary.", "alternatives": [], "questions": [{"q": "How does the seat map show availability?", "a": "Ticket statuses for the event, cached in Redis for a few seconds. During an on-sale I'd also push changes to open seat maps over SSE, but the hold is still the real check."}]}
+  events_cache: {"why": "Event details and seat availability are read thousands of times per change, so cache them with a short TTL and delete on change.", "alternatives": ["Memcached for plain key-value."], "questions": [{"q": "Hot event during an on-sale?", "a": "One key read by everyone: keep a copy in each service's memory for a second or two and coalesce misses so one request refreshes it."}]}
+  replicas: {"why": "Cache misses read from replicas, keeping the primary for holds and sales.", "alternatives": [], "questions": [{"q": "Replica lag shows a sold seat?", "a": "For a moment, yes; the conditional hold on the primary is the real check."}]}
+  search: {"why": "Full-text, filters and geo on events don't belong in Postgres at this volume; Elasticsearch is built for them.", "alternatives": ["OpenSearch; Postgres full-text at small scale."], "questions": [{"q": "Is it the source of truth?", "a": "No, it's derived from Postgres via CDC and can be rebuilt from it."}]}
+  waiting_room: {"why": "Turns an on-sale stampede into a queue: fans wait in line and are admitted at the rate booking can complete, with a signed token booking checks.", "alternatives": ["Queue-it or Cloudflare Waiting Room as a product."], "questions": [{"q": "Isn't that unfair?", "a": "It's fairer than retries: order of arrival (or a randomised lottery at open) instead of whoever hammers refresh fastest."}, {"q": "Bots?", "a": "Require login and a verified account to join, limit tickets per account, and add a challenge at the queue entrance."}]}
+  booking_svc: {"why": "Holds seats with one conditional update, confirms with payment, and releases on failure, all against the primary.", "alternatives": [], "questions": [{"q": "Payment succeeds but the hold expired?", "a": "Confirm marks seats sold only if the hold is still ours; if not, refund automatically. I'd also extend the hold while payment is in progress."}]}
+  payments: {"why": "Card handling stays with a payment provider; we send a token and an idempotency key.", "alternatives": ["Adyen, Braintree."], "questions": [{"q": "Charge retried after a timeout?", "a": "Same idempotency key, so the provider returns the first result instead of charging twice."}]}
+  tickets_db: {"why": "Tickets, holds and bookings in Postgres, so a hold is one transaction with a conditional update.", "alternatives": ["DynamoDB with conditional writes per seat."], "questions": [{"q": "Will one primary cope with an on-sale?", "a": "A few thousand conditional updates a second is fine for Postgres, and the waiting room keeps it there. Past that, shard by event_id, since a booking never spans events."}]}
+  cdc: {"why": "Database changes stream into Kafka without the app writing twice.", "alternatives": ["Postgres logical replication straight to the indexer."], "questions": [{"q": "Why Kafka in the middle?", "a": "Several consumers (search, analytics, notifications) can read the same changes and replay them after a bug."}]}
+  indexer: {"why": "Applies event changes to the search index, idempotently by event id and version.", "alternatives": [], "questions": [{"q": "Indexer falls behind?", "a": "Search is a few seconds stale; add consumers up to the partition count, and alert on lag."}]}
