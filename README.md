@@ -4,6 +4,8 @@
 
 **Practice system design interviews against a simulator that actually runs your diagram.** Draw a design, push traffic through it, take machines down and watch what breaks. A tutor walks through 33 reference answers step by step, and an AI interviewer runs mock rounds and grades each phase.
 
+**[Try it in your browser](https://isaali.codes/system-design-simulator/)**, no install. The hosted copy has everything except the AI interviewer, AI grading and voice answers, which need the local server below.
+
 ![The tutor walking through the URL shortener, one step at a time](docs/tutor.png)
 
 Most system design practice is reading answers. This is closer to the real thing. Your boxes and arrows carry load, so a missing cache or a single database shows up as a bottleneck instead of a vague feeling. The reference designs are held to the same standard, and the tests fail if any of them has an idle block or falls over under its own traffic.
@@ -12,6 +14,8 @@ Most system design practice is reading answers. This is closer to the real thing
 
 | Tab | What it does |
 | --- | --- |
+| **Today** | An 8-week study plan as a daily track sheet. Each day lists what to do, ticks tasks off as you do them in the other tabs, and logs notes, minutes and confidence. A calendar shows what's done, partly done and missed. |
+| **Learn** | Nine modules from fundamentals to production, each with diagrams, lessons and a short test, plus the ten designs worth knowing cold. |
 | **Tutor** | Step through a problem the way a strong round goes: requirements, estimates, API, data model, high-level design, deep dives and trade-offs. The reference diagram builds up as you go, and every block and arrow explains why it's there. It can read each step aloud. |
 | **Mock interview** | A guided round, one question at a time. Answer by voice or typing, then reveal the strong answer, the points you should have hit and what to draw next. A clock and beat track keep you on pace. |
 | **Practice** | A 45-minute round with an AI interviewer that responds when you pause. When you finish, Claude scores every phase against the rubric and compares your diagram with the reference. |
@@ -57,7 +61,7 @@ To add one, copy [`problems/url-shortener.yaml`](problems/url-shortener.yaml). `
 ## Development
 
 ```bash
-npm test            # 267 tests: the simulator, every problem and the answer bank
+npm test            # 273 tests: the simulator, every problem and the answer bank
 npm run typecheck
 npm run app         # build the web app and serve it from the local server
 npm run ipad        # serve over https on your Wi-Fi so a tablet can use its mic

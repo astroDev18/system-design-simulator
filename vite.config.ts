@@ -10,6 +10,8 @@ const https = lan ? { key: readFileSync(".cert/key.pem"), cert: readFileSync(".c
 // Dev: Vite on 5273, API and the live socket proxied to the server on 5274.
 export default defineConfig({
   root: "web",
+  // The GitHub Pages build sets SDS_BASE to /system-design-simulator/.
+  base: process.env.SDS_BASE ?? "/",
   plugins: [react()],
   resolve: { alias: { "@sim": new URL("./src/sim", import.meta.url).pathname } },
   build: { outDir: "dist", emptyOutDir: true },

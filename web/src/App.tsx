@@ -8,9 +8,14 @@ import { DrillsPage } from "./pages/DrillsPage";
 import { ProgressPage } from "./pages/ProgressPage";
 import { AnswersPage } from "./pages/AnswersPage";
 import { MockPage } from "./pages/MockPage";
+import { TodayPage } from "./pages/TodayPage";
+import { LearnPage } from "./pages/LearnPage";
+import type { Task } from "../../src/course/plan";
 
-type Tab = "progress" | "tutor" | "mock" | "answers" | "labs" | "drills" | "practice" | "sandbox";
+type Tab = "today" | "learn" | "progress" | "tutor" | "mock" | "answers" | "labs" | "drills" | "practice" | "sandbox";
 const TABS: { id: Tab; label: string; ready: boolean }[] = [
+  { id: "today", label: "Today", ready: true },
+  { id: "learn", label: "Learn", ready: true },
   { id: "progress", label: "Progress", ready: true },
   { id: "tutor", label: "Tutor", ready: true },
   { id: "mock", label: "Mock interview", ready: true },
@@ -22,7 +27,8 @@ const TABS: { id: Tab; label: string; ready: boolean }[] = [
 ];
 
 export function App() {
-  const [tab, setTab] = useState<Tab>(() => { const t = localStorage.getItem("sds.tab") as Tab | null; return t && TABS.some((x) => x.id === t) ? t : "tutor"; });
+  const [tab, setTab] = useState<Tab>(() => { const t = localStorage.getItem("sds.tab") as Tab | null; return t && TABS.some((x) => x.id === t) ? t : "today"; });
+  const [learnModule, setLearnModule] = useState<string | undefined>();
   // Problem handed between tabs ("Practice this one", "Walk through the reference").
   const [handoff, setHandoff] = useState<string | undefined>();
   const open = (t: Tab, problemId?: string) => {
@@ -54,6 +60,12 @@ export function App() {
           ))}
         </nav>
       </header>
+      {tab === "today" && <TodayPage onGo={(t: Task) => {
+        if (t.tab === "learn") { setLearnModule(t.moduleId); open("learn"); }
+        else if (t.tab === "practice" || t.tab === "mock") open(t.tab, t.problemId);
+        else if (t.tab === "drills" || t.tab === "progress") open(t.tab);
+      }} />}
+      {tab === "learn" && <LearnPage moduleId={learnModule} onPractice={(id) => open("practice", id)} />}
       {tab === "tutor" && <TutorPage onOpenInSandbox={(design: Design) => { sendToSandbox(design); open("sandbox"); }} onPractice={(id) => open("practice", id)} onMock={(id) => open("mock", id)} onCard={(id) => { localStorage.setItem("sds.answers.card", id); open("answers"); }} />}
       {tab === "mock" && <MockPage problemId={handoff} onTutor={(id) => open("tutor", id)} />}
       {tab === "practice" && <PracticePage problemId={handoff} onTutor={(id) => open("tutor", id)} />}

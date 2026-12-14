@@ -14,6 +14,9 @@ import { CardMatcher, strongMatch } from "../bank/match.js";
 import { BgeEmbedder } from "../bank/embed.js";
 import { Segmenter } from "../live/vad.js";
 
+// Course questions for /api/quiz, from /course/course.json.
+interface CourseQ { q: string; a: string; points: string[] }
+
 // Local server: Claude calls (key stays here) and speech-to-text for the browser.
 // Binds to 127.0.0.1 only.
 
@@ -30,6 +33,17 @@ const matcher = new CardMatcher(bank, new BgeEmbedder());
 const bankReady = matcher.warm().then(() => true, (e) => { console.error(`answer bank: embeddings unavailable (${(e as Error).message}); matching by words`); return false; });
 const wordMatcher = new CardMatcher(bank);
 const stt = new MoonshineStt();
+const courseQuestions = (() => {
+  const out = new Map<string, CourseQ>();
+  const file = join(root, "course", "course.json");
+  if (!existsSync(file)) return out;
+  const c = JSON.parse(readFileSync(file, "utf8")) as { modules: { id: string; quiz: [string, string][]; ex: { q: string; a: string[] } }[] };
+  for (const m of c.modules) {
+    m.quiz.forEach(([q, a], i) => out.set(`q_${m.id}_${i}`, { q, a, points: [] }));
+    out.set(`x_${m.id}`, { q: m.ex.q, a: m.ex.a.join(" "), points: m.ex.a });
+  }
+  return out;
+})();
 const staticDir = join(root, "web", "dist");
 
 const MIME: Record<string, string> = { ".html": "text/html; charset=utf-8", ".js": "text/javascript", ".css": "text/css", ".svg": "image/svg+xml", ".json": "application/json", ".png": "image/png" };
@@ -81,6 +95,11 @@ const server = createServer(async (req, res) => {
         const m = semantic ? matcher : wordMatcher;
         const matches = await m.match(question, { limit: 4, prefer: typeof body.problemId === "string" ? body.problemId : undefined });
         return send(res, 200, { matches: matches.map((x) => ({ id: x.card.id, score: x.score, via: x.via })), strong: strongMatch(matches[0], semantic) });
+      }
+      if (path === "/api/quiz") {
+        const q = courseQuestions.get(String(body.questionId ?? ""));
+        if (!q || typeof body.answer !== "string" || !body.answer.trim()) return send(res, 400, { error: "need a question and an answer" });
+        return send(res, 200, await checkAnswer(q.q, body.answer.slice(0, 6000), q.a, q.points, generate));
       }
       if (path === "/api/check") {
         // Deep-dive cards are "<problem>/<dive>"; bank cards are "bank/<card>" (the one-liner) or "bank/<card>/<n>" (a follow-up).
@@ -161,5 +180,5 @@ function attachListen(ws: WebSocket) {
 }
 
 server.listen(PORT, "127.0.0.1", () => {
-  console.log(`sysdesign-sim server on http://127.0.0.1:${PORT}  (Claude: ${claudeAvailable() ? "ready" : "not set up, add ANTHROPIC_API_KEY to .env"})`);
+  console.log(`sysdesign-sim server on http://127.0.0.1:${PORT}  (Claude: ${process.env.CLAUDE_PROXY_KEY ? "via your wrapper" : claudeAvailable() ? "ready" : "not set up, add CLAUDE_PROXY_KEY or ANTHROPIC_API_KEY to .env"})`);
 });

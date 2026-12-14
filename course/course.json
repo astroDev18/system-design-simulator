@@ -1,0 +1,2362 @@
+{
+ "modules": [
+  {
+   "id": "fundamentals",
+   "n": 1,
+   "short": "Fundamentals",
+   "title": "Understand the fundamentals",
+   "time": "About 5 hours",
+   "why": "Every design starts by deciding what the system must do and how well. These are the words and numbers you use to justify every later choice, so they come first.",
+   "diagram": {
+    "w": 780,
+    "h": 260,
+    "cap": "The app tier scales sideways because it holds no state. The single database primary is the one part that can still take everything down.",
+    "nodes": [
+     {
+      "id": "u",
+      "x": 90,
+      "y": 130,
+      "t": "Users",
+      "s": "100M a day"
+     },
+     {
+      "id": "lb",
+      "x": 270,
+      "y": 130,
+      "t": "Load balancer",
+      "s": "a redundant pair"
+     },
+     {
+      "id": "a1",
+      "x": 470,
+      "y": 65,
+      "t": "App server",
+      "s": "stateless"
+     },
+     {
+      "id": "a2",
+      "x": 470,
+      "y": 195,
+      "t": "App server",
+      "s": "stateless"
+     },
+     {
+      "id": "db",
+      "x": 680,
+      "y": 130,
+      "t": "Database",
+      "s": "one primary",
+      "k": "warn"
+     }
+    ],
+    "edges": [
+     [
+      "u",
+      "lb",
+      "HTTPS"
+     ],
+     [
+      "lb",
+      "a1",
+      "spread"
+     ],
+     [
+      "lb",
+      "a2",
+      "spread"
+     ],
+     [
+      "a1",
+      "db",
+      "reads, writes"
+     ],
+     [
+      "a2",
+      "db",
+      ""
+     ]
+    ]
+   },
+   "topics": [
+    {
+     "t": "Functional and non-functional requirements",
+     "what": [
+      "Functional requirements say what the system does: users post photos, follow people, see a feed. Non-functional requirements say how well it does it: how fast, how available, how consistent, how much data, at what cost.",
+      "In an interview, list three or four functional requirements and confirm them. Then pick the two or three non-functional ones that will actually shape the design, and put numbers on them."
+     ],
+     "facts": [
+      "Write them as numbers: \"feed loads in under 200 ms at p99\", \"99.99% available for payments\"",
+      "Scale, latency, availability, consistency, durability and cost are the usual non-functional list",
+      "Say what is out of scope out loud, then don't design it",
+      "Different features can have different needs. Likes can be eventually consistent while a balance cannot"
+     ],
+     "trap": "Reciting every non-functional requirement for every system. Name the ones that force a trade-off, because those are the ones you will be asked to defend."
+    },
+    {
+     "t": "Latency, throughput and bandwidth",
+     "what": [
+      "Latency is how long one operation takes. Throughput is how many operations finish per second. Bandwidth is the most data a link can carry per second. They are related but not the same, and a system can have great throughput with terrible latency.",
+      "Always talk in percentiles. The average hides the slow requests that users actually notice. Little's law ties them together: requests in flight equal throughput times latency."
+     ],
+     "facts": [
+      "Memory read about 100 ns. SSD random read about 100 µs. Round trip in one data center about 0.5 ms",
+      "Cross-continent round trip 70 to 150 ms. That is why you put data near users",
+      "Little's law: 1,000 requests/s at 200 ms means about 200 in flight",
+      "Fan-out makes the tail worse. If one call in 100 is slow, a page making 100 calls is slow about 63% of the time"
+     ],
+     "trap": "Pushing throughput up until queues form. Latency stays flat until utilisation gets high, then climbs very fast. Leave headroom."
+    },
+    {
+     "t": "Availability, reliability and durability",
+     "what": [
+      "Availability is the share of time the system answers. Reliability is whether it keeps doing the right thing over time. Durability is whether data, once acknowledged, survives. A system can be up and still lose data, or down while the data is perfectly safe.",
+      "Dependencies in series multiply their availability, so every extra hard dependency lowers yours. Redundant copies in parallel raise it."
+     ],
+     "facts": [
+      "99.9% allows about 43 minutes down a month, 8.8 hours a year",
+      "99.99% allows about 4.4 minutes a month, 53 minutes a year",
+      "99.999% allows about 5 minutes a year",
+      "Two 99.9% services in series give about 99.8%. Two redundant 99.9% copies give about 99.9999%",
+      "S3 is designed for eleven nines of durability, which is a statement about loss, not uptime"
+     ],
+     "trap": "Saying \"five nines\" without saying how. Each nine costs roughly ten times more in redundancy, automation and on-call discipline."
+    },
+    {
+     "t": "Horizontal vs vertical scaling",
+     "what": [
+      "Vertical scaling means a bigger machine. It is simple and needs no code changes, but it has a ceiling and leaves one machine as a single point of failure. Horizontal scaling means more machines. It has no real ceiling but needs work spread across them.",
+      "The usual path: keep the app tier stateless so you can add servers freely, and keep sessions in a token or a shared store. Scale the database vertically first, then add read replicas, and shard only when writes outgrow one machine."
+     ],
+     "facts": [
+      "Stateless servers scale horizontally behind a load balancer",
+      "A well-tuned Postgres on a large instance handles thousands of writes a second, often more",
+      "Sharding is the last step, because cross-shard queries and transactions are expensive",
+      "Autoscale on a signal that leads load, such as queue depth or CPU, not on errors"
+     ],
+     "trap": "Jumping straight to sharding. Interviewers like to hear why one big database plus replicas is not enough before you split it."
+    },
+    {
+     "t": "Single points of failure",
+     "what": [
+      "A single point of failure is anything whose loss takes the whole system down: one database primary, one load balancer, one region, one config service, even one person who knows how to deploy.",
+      "You remove them with redundancy plus automatic failover. Failover has its own risks, such as two nodes both believing they lead, so say how you detect failure and how you fence the old leader."
+     ],
+     "facts": [
+      "Walk the request path box by box and ask \"what if this dies?\"",
+      "Redundancy that has never been tested should be treated as missing",
+      "Spread replicas across availability zones, not just across machines",
+      "Disruption budgets stop a deploy or node rotation from removing every copy at once"
+     ],
+     "trap": "Fixing the obvious ones (servers) and missing the hidden ones (DNS, a shared secret store, a single queue, a cron job on one box)."
+    },
+    {
+     "t": "Back-of-the-envelope estimates",
+     "what": [
+      "Estimates tell you which problems are real. Go from daily users to requests per day, to requests per second, to peak, then to storage per year and bandwidth. Round hard and keep moving.",
+      "The point of the numbers is the decision they force: is this read-heavy, does it fit in memory, does one database cope, do we need a CDN."
+     ],
+     "facts": [
+      "A day is about 100,000 seconds (86,400). 1 million a day is about 12 a second",
+      "1 billion a day is about 12,000 a second. Peaks run 2 to 10 times the average",
+      "Text post about 1 KB, photo about 200 KB to 2 MB, a minute of 1080p video about 40 MB",
+      "Worked example: 100M users posting twice and reading 50 posts a day is 2,300 writes/s and 58,000 reads/s, so it is 25 to 1 read-heavy and needs caching",
+      "200M posts a day at 1 KB is 200 GB a day, about 73 TB a year"
+     ],
+     "trap": "Spending ten minutes on arithmetic. Two minutes, round numbers, then say what they mean for the design."
+    }
+   ],
+   "quiz": [
+    [
+     "Two services are each 99.9% available and a request needs both. What is the combined availability?",
+     "About 99.8%, because 0.999 × 0.999 ≈ 0.998. That is roughly 17.5 hours down a year instead of 8.8."
+    ],
+    [
+     "50 million requests a day with a peak three times the average. Peak requests per second?",
+     "50M / 86,400 ≈ 580 a second on average, so about 1,700 a second at peak."
+    ],
+    [
+     "Why quote p99 latency instead of the average?",
+     "The average hides the slow tail that users feel, and pages that fan out to many calls hit the tail constantly. SLOs are written on percentiles for that reason."
+    ],
+    [
+     "Give an example of a system that is available but not durable.",
+     "A cache or queue that keeps answering but loses acknowledged writes when a node restarts. It is up, but data is gone."
+    ]
+   ],
+   "ex": {
+    "q": "A URL shortener creates 100 million links a month and is read ten times for every write. Estimate requests per second and five years of storage.",
+    "a": [
+     "Writes: 100M a month / about 2.6M seconds ≈ 40 a second",
+     "Reads: ten times that, about 400 a second, perhaps 2,000 at peak",
+     "Links in five years: 100M × 60 = 6 billion",
+     "At about 500 bytes per link that is 3 TB, which fits one database but suggests partitioning by key later",
+     "Reads dominate and links never change, so a cache in front of the store does most of the work"
+    ]
+   }
+  },
+  {
+   "id": "requests",
+   "n": 2,
+   "short": "Requests",
+   "title": "Understand how a request travels",
+   "time": "About 4 hours",
+   "why": "Before any of your services run, a request crosses DNS, a transport handshake, encryption and several layers of proxies. Knowing each hop tells you where latency, failures and security live.",
+   "diagram": {
+    "w": 900,
+    "h": 290,
+    "cap": "A browser resolves the name, opens a connection, and the request passes a layer 4 balancer, a layer 7 proxy and a gateway before any service code runs.",
+    "nodes": [
+     {
+      "id": "br",
+      "x": 90,
+      "y": 75,
+      "t": "Browser"
+     },
+     {
+      "id": "dns",
+      "x": 90,
+      "y": 220,
+      "t": "DNS resolver",
+      "s": "cached by TTL"
+     },
+     {
+      "id": "nlb",
+      "x": 300,
+      "y": 75,
+      "t": "Layer 4 balancer",
+      "s": "NLB · TCP"
+     },
+     {
+      "id": "alb",
+      "x": 510,
+      "y": 75,
+      "t": "Layer 7 proxy",
+      "s": "ALB · NGINX"
+     },
+     {
+      "id": "gw",
+      "x": 740,
+      "y": 75,
+      "t": "API gateway",
+      "s": "auth · limits"
+     },
+     {
+      "id": "svc",
+      "x": 740,
+      "y": 220,
+      "t": "Service",
+      "s": "your code",
+      "k": "key"
+     }
+    ],
+    "edges": [
+     [
+      "br",
+      "dns",
+      "name to IP"
+     ],
+     [
+      "br",
+      "nlb",
+      "TCP + TLS"
+     ],
+     [
+      "nlb",
+      "alb",
+      "forward"
+     ],
+     [
+      "alb",
+      "gw",
+      "route by path"
+     ],
+     [
+      "gw",
+      "svc",
+      "authorised call"
+     ]
+    ]
+   },
+   "topics": [
+    {
+     "t": "DNS",
+     "what": [
+      "DNS turns a name into an address. Your device asks a recursive resolver, which asks the root servers, then the servers for the top-level domain, then the domain's own authoritative servers, and caches each answer for its TTL.",
+      "Because it is the first hop, DNS is also a routing tool. It can send users to the nearest region, split traffic by weight, or fail over when a health check fails."
+     ],
+     "facts": [
+      "A record maps to IPv4, AAAA to IPv6, CNAME to another name",
+      "Every answer is cached for its TTL, including \"this name does not exist\"",
+      "Route 53 and similar services do latency-based, geo and weighted routing",
+      "DNS failover is only as fast as the longest cache in the path"
+     ],
+     "trap": "Promising instant failover through DNS. Resolvers, browsers and long-lived connections keep old answers, some past the TTL."
+    },
+    {
+     "t": "TCP, UDP and QUIC",
+     "what": [
+      "TCP gives an ordered, reliable byte stream. It costs a handshake round trip and slows down when packets are lost, and one lost packet holds up everything behind it. UDP just sends datagrams with no promises, which suits DNS, voice, video calls and games.",
+      "QUIC runs on UDP and is the base of HTTP/3. It merges the transport and TLS handshakes, keeps separate streams independent so one loss doesn't block the rest, and survives a phone switching from Wi-Fi to mobile data."
+     ],
+     "facts": [
+      "TCP handshake: 1 round trip before any data",
+      "TLS 1.3 adds 1 more on TCP. QUIC does both in 1, and 0 on resumption",
+      "Head-of-line blocking is TCP's main weakness for many parallel requests",
+      "UDP is not \"faster\" by itself. You give up ordering and retries and rebuild what you need"
+     ],
+     "trap": "Choosing UDP for a chat app. Messages must arrive in order and exactly once, which is what TCP or QUIC already gives you."
+    },
+    {
+     "t": "HTTP, HTTPS and TLS",
+     "what": [
+      "HTTP/1.1 sends one request at a time per connection, so browsers open several. HTTP/2 multiplexes many requests over one connection. HTTP/3 does the same over QUIC, removing TCP's head-of-line blocking.",
+      "HTTPS is HTTP inside TLS. TLS proves the server's identity with a certificate signed by a trusted authority, then encrypts the traffic. With mutual TLS the client also presents a certificate, which is common between services and with banks."
+     ],
+     "facts": [
+      "TLS 1.3 handshake takes 1 round trip",
+      "Certificates chain up to a root the client already trusts. Broken chains are the usual failure",
+      "Terminate TLS at the edge, and re-encrypt inside if compliance needs it",
+      "HTTP/2 uses one connection, so a single slow TCP flow can stall many requests"
+     ],
+     "trap": "Saying HTTPS makes an API secure. It protects data in transit. Authentication, authorisation and input checks are separate."
+    },
+    {
+     "t": "Reverse proxies",
+     "what": [
+      "A reverse proxy such as NGINX or Envoy sits in front of your servers and speaks for them. Clients never see the servers behind it.",
+      "It terminates TLS, compresses responses, serves and caches static files, buffers slow clients so app servers aren't tied up, retries, and routes by host or path. A forward proxy is the mirror image: it acts for clients going out."
+     ],
+     "facts": [
+      "Reverse proxy: acts for servers. Forward proxy: acts for clients",
+      "Buffering slow clients protects thread-per-request app servers",
+      "Proxies add a hop, usually well under a millisecond in one data center",
+      "Run more than one, or the proxy becomes your new single point of failure"
+     ],
+     "trap": "Forgetting that the proxy changes the client IP. Pass it on in X-Forwarded-For or use the PROXY protocol, or rate limits and logs see only the proxy."
+    },
+    {
+     "t": "Load balancing",
+     "what": [
+      "A load balancer spreads requests over healthy servers and takes dead ones out. Layer 4 balancers like AWS NLB route TCP or UDP by address and port, and are very fast. Layer 7 balancers like AWS ALB read HTTP, so they can route by path, host or header and terminate TLS.",
+      "The algorithm matters less than health checks and draining. Round robin, least connections and least outstanding requests all work. Consistent hashing gives stickiness when a key must land on the same server."
+     ],
+     "facts": [
+      "NLB: TCP and UDP, static IPs, keeps client IP, huge throughput",
+      "ALB: HTTP and WebSocket aware, path and host rules, TLS termination",
+      "Health checks remove dead targets. Draining lets in-flight requests finish",
+      "Sticky sessions are a smell. Prefer stateless servers"
+     ],
+     "trap": "Shutting a server down before the balancer stops sending to it, which causes errors on every deploy."
+    },
+    {
+     "t": "API gateways",
+     "what": [
+      "An API gateway is the front door for API consumers. It handles authentication, rate limits, quotas, API keys, request validation and routing to the right service, so each service doesn't reimplement them.",
+      "Examples are Amazon API Gateway, Kong and KrakenD. It overlaps with a layer 7 balancer, but it knows about consumers and products, not just servers."
+     ],
+     "facts": [
+      "Typical jobs: auth, rate limiting, validation, routing, request shaping, usage plans",
+      "Return 429 with Retry-After when a caller is over its limit",
+      "Keep it thin. Business logic belongs in services",
+      "Put timeouts on every call the gateway makes"
+     ],
+     "trap": "Letting the gateway grow business rules. It becomes a deploy bottleneck that every team has to change."
+    }
+   ],
+   "quiz": [
+    [
+     "Why can DNS failover take much longer than the record's TTL?",
+     "Resolvers and clients cache answers, some ignore short TTLs, failures are cached too, and open connections never re-resolve at all."
+    ],
+    [
+     "When would you pick an NLB over an ALB?",
+     "For non-HTTP protocols, the highest throughput and lowest latency, static IPs, keeping the client's IP, or passing TLS straight through to the servers."
+    ],
+    [
+     "What did HTTP/2 fix, and what does HTTP/3 add on top?",
+     "HTTP/2 multiplexes many requests over one connection. HTTP/3 moves to QUIC, removing TCP head-of-line blocking and shortening the handshake."
+    ],
+    [
+     "A pod is deleted mid-traffic. How do you avoid failed requests?",
+     "Stop sending it new traffic first (endpoint removal or deregistration delay), let in-flight requests finish within a grace period, then exit. A preStop pause covers the gap."
+    ]
+   ],
+   "ex": {
+    "q": "Trace what happens when someone types example.com into a browser on a cold connection, and estimate the time at a 50 ms round trip.",
+    "a": [
+     "DNS lookup through the resolver, possibly several round trips if nothing is cached",
+     "TCP handshake, 1 round trip",
+     "TLS 1.3 handshake, 1 round trip, checking the certificate chain",
+     "HTTP request and response, 1 round trip, then more for CSS and scripts",
+     "About 3 round trips plus DNS, so 150 ms or more before the first byte. HTTP/3 saves a round trip, and a CDN edge near the user shrinks each one"
+    ]
+   }
+  },
+  {
+   "id": "communication",
+   "n": 3,
+   "short": "Communication",
+   "title": "Learn how services communicate",
+   "time": "About 5 hours",
+   "why": "Once a request is inside, services talk to each other and to clients in different styles. Picking the wrong one shows up as wasted bandwidth, chatty APIs or connections you can't scale.",
+   "diagram": {
+    "w": 900,
+    "h": 290,
+    "cap": "Clients use REST or GraphQL at the gateway, services call each other over gRPC, and events go back out to apps over WebSocket or SSE and to partners as signed webhooks.",
+    "nodes": [
+     {
+      "id": "app",
+      "x": 90,
+      "y": 145,
+      "t": "Mobile app"
+     },
+     {
+      "id": "gw",
+      "x": 320,
+      "y": 145,
+      "t": "Gateway",
+      "s": "REST · GraphQL"
+     },
+     {
+      "id": "ord",
+      "x": 560,
+      "y": 70,
+      "t": "Order service"
+     },
+     {
+      "id": "wal",
+      "x": 800,
+      "y": 70,
+      "t": "Wallet service"
+     },
+     {
+      "id": "ev",
+      "x": 560,
+      "y": 220,
+      "t": "Event service"
+     },
+     {
+      "id": "pt",
+      "x": 800,
+      "y": 220,
+      "t": "Partner server"
+     }
+    ],
+    "edges": [
+     [
+      "app",
+      "gw",
+      "HTTPS"
+     ],
+     [
+      "gw",
+      "ord",
+      "gRPC"
+     ],
+     [
+      "ord",
+      "wal",
+      "gRPC"
+     ],
+     [
+      "ord",
+      "ev",
+      "order event"
+     ],
+     [
+      "ev",
+      "gw",
+      "push to sockets",
+      {
+       "p": 0.45
+      }
+     ],
+     [
+      "ev",
+      "pt",
+      "signed webhook"
+     ]
+    ]
+   },
+   "topics": [
+    {
+     "t": "REST, GraphQL and gRPC",
+     "what": [
+      "REST models resources with URLs and HTTP verbs. It is simple, cacheable and understood by every tool, but clients often fetch too much or need several calls. GraphQL lets the client ask for exactly the fields it needs from one endpoint, which suits many client types, at the cost of harder caching and expensive queries if you don't limit them.",
+      "gRPC sends Protocol Buffers over HTTP/2 with a typed contract and streaming. It is fast and strict, which makes it the usual choice between services. Browsers need a proxy to use it."
+     ],
+     "facts": [
+      "Public APIs: REST with OpenAPI. Many client shapes: GraphQL. Internal calls: gRPC",
+      "GraphQL needs query depth and cost limits, and batching to avoid N+1 lookups",
+      "gRPC deadlines travel with the call. Always set one",
+      "REST caching works with plain HTTP caches and CDNs"
+     ],
+     "trap": "Choosing GraphQL for service-to-service traffic. It solves a client problem and adds parsing and resolver overhead inside."
+    },
+    {
+     "t": "WebSockets, SSE and long polling",
+     "what": [
+      "Long polling holds a request open until there is news or a timeout, then the client asks again. It works everywhere but wastes requests. Server-sent events keep one HTTP response open and stream text from server to client, with automatic reconnect. WebSockets open a full two-way connection.",
+      "Use SSE when only the server talks: live scores, notifications, streaming LLM tokens. Use WebSockets when both sides talk all the time: chat, games, collaborative editing."
+     ],
+     "facts": [
+      "SSE resumes with Last-Event-ID after a reconnect",
+      "A WebSocket server keeps per-connection state, so you need a map of user to server",
+      "Fan-out across connection servers usually goes through Redis pub/sub or a broker",
+      "One server can hold tens of thousands of idle connections. Memory per connection is the limit"
+     ],
+     "trap": "Forgetting how a message reaches a user connected to a different server. Say where the user-to-server map lives and how messages are routed."
+    },
+    {
+     "t": "Webhooks",
+     "what": [
+      "A webhook is a server calling a URL the customer registered, when something happens. It is how payment providers tell you a payment settled and how you tell partners about events.",
+      "Delivery is at least once and order is not guaranteed, so receivers must dedupe by event ID and treat the webhook as a hint, checking state if it matters. Senders sign each payload and retry with backoff."
+     ],
+     "facts": [
+      "Sign with HMAC over the body and a timestamp, and reject old timestamps to stop replays",
+      "Receivers acknowledge fast and process asynchronously",
+      "Retry with exponential backoff for hours, then stop and alert",
+      "Offer a polling API too, so customers can reconcile what they missed"
+     ],
+     "trap": "Letting one slow receiver hold up delivery to everyone else. Isolate receivers with their own queues and concurrency limits."
+    },
+    {
+     "t": "Authentication and authorisation",
+     "what": [
+      "Authentication proves who is calling. Authorisation decides what they may do. Sessions keep state on the server and give the browser a cookie. JWTs are signed tokens that carry claims, so any service can check them without a lookup, but they are hard to revoke early.",
+      "OAuth 2.0 is delegated authorisation: an app gets a token to act for a user without seeing their password. OpenID Connect adds an ID token that says who the user is. Between services, use mutual TLS, signed JWTs or hashed API keys."
+     ],
+     "facts": [
+      "Short-lived access tokens plus refresh tokens keep JWT revocation manageable",
+      "Apps use the authorisation code flow with PKCE",
+      "A JWT is signed, not encrypted. Anyone can read its claims",
+      "Check alg, exp, aud and iss on every token",
+      "Authorisation models: roles (RBAC), attributes (ABAC), and ownership checks"
+     ],
+     "trap": "Checking that a user is logged in but not that they own the resource. That is the most common real API vulnerability."
+    },
+    {
+     "t": "API versioning and pagination",
+     "what": [
+      "Version your API so old clients keep working. The common choices are a version in the URL, a version header, or only ever making additive changes. Whatever you pick, never remove or rename a field that clients use without a deprecation period.",
+      "Paginate every list. Offset pagination is simple but slow on deep pages and skips or repeats items when data changes. Cursor (keyset) pagination remembers the last item seen and asks for the next ones, which is stable and uses the index."
+     ],
+     "facts": [
+      "Keyset query: WHERE (created_at, id) < (last values) ORDER BY created_at DESC, id DESC LIMIT 50",
+      "Return an opaque cursor so you can change its contents later",
+      "Additive changes (new optional fields) never need a new version",
+      "Use idempotency keys on POSTs that create things"
+     ],
+     "trap": "Offset pagination on a live feed. New posts shift every page, so users see duplicates."
+    }
+   ],
+   "quiz": [
+    [
+     "A live scoreboard for millions of browsers, data only flows one way. Which transport?",
+     "Server-sent events, fed by a fan-out layer. WebSockets also work but add two-way overhead you don't need. Long polling is the fallback."
+    ],
+    [
+     "Why is offset pagination wrong for an infinite feed?",
+     "Inserts shift items between pages, so users see repeats or miss items, and large offsets scan and throw away rows. Use a keyset cursor."
+    ],
+    [
+     "A webhook receiver gets the same event twice. What should happen?",
+     "Dedupe on the event ID with a unique constraint, return 2xx both times, and apply the effect once."
+    ],
+    [
+     "How do you revoke a JWT before it expires?",
+     "Keep access tokens short-lived with refresh tokens, keep a denylist of token IDs, rotate signing keys, or switch to opaque tokens checked by introspection."
+    ]
+   ],
+   "ex": {
+    "q": "Design webhook delivery for a payments API that sends payment.succeeded to thousands of merchants.",
+    "a": [
+     "Write each event to a durable outbox in the same transaction as the payment change",
+     "Workers deliver per merchant with their own concurrency limit, so one slow merchant can't block others",
+     "Sign with HMAC over timestamp and body, and include an event ID for dedupe",
+     "Retry with exponential backoff and jitter for about three days, then disable the endpoint and email the merchant",
+     "Expose an events API so merchants can fetch anything they missed"
+    ]
+   }
+  },
+  {
+   "id": "storage",
+   "n": 4,
+   "short": "Storage",
+   "title": "Learn how to store and search data",
+   "time": "About 9 hours, the biggest module",
+   "why": "Most interview designs turn on where the data lives. Each kind of store is built around one access pattern, and the right answer is usually two or three stores side by side.",
+   "diagram": {
+    "w": 980,
+    "h": 300,
+    "cap": "One service, six stores, each picked for how the data is read: transactions in Postgres, lookups by key in DynamoDB, append-heavy messages in Cassandra, files in S3, text in Elasticsearch, embeddings in pgvector.",
+    "nodes": [
+     {
+      "id": "svc",
+      "x": 490,
+      "y": 60,
+      "t": "Service",
+      "k": "key"
+     },
+     {
+      "id": "pg",
+      "x": 85,
+      "y": 240,
+      "t": "PostgreSQL",
+      "s": "orders · money",
+      "w": 140
+     },
+     {
+      "id": "dy",
+      "x": 247,
+      "y": 240,
+      "t": "DynamoDB",
+      "s": "carts by key",
+      "w": 140
+     },
+     {
+      "id": "cs",
+      "x": 409,
+      "y": 240,
+      "t": "Cassandra",
+      "s": "chat messages",
+      "w": 140
+     },
+     {
+      "id": "s3",
+      "x": 571,
+      "y": 240,
+      "t": "S3",
+      "s": "images · video",
+      "w": 140
+     },
+     {
+      "id": "es",
+      "x": 733,
+      "y": 240,
+      "t": "Elasticsearch",
+      "s": "text search",
+      "w": 140
+     },
+     {
+      "id": "vc",
+      "x": 895,
+      "y": 240,
+      "t": "pgvector",
+      "s": "similar items",
+      "w": 140
+     }
+    ],
+    "edges": [
+     [
+      "svc",
+      "pg",
+      "transactions",
+      {
+       "p": 0.62
+      }
+     ],
+     [
+      "svc",
+      "dy",
+      "get · put",
+      {
+       "p": 0.62
+      }
+     ],
+     [
+      "svc",
+      "cs",
+      "append",
+      {
+       "p": 0.62
+      }
+     ],
+     [
+      "svc",
+      "s3",
+      "presigned URL",
+      {
+       "p": 0.62
+      }
+     ],
+     [
+      "svc",
+      "es",
+      "query",
+      {
+       "p": 0.62
+      }
+     ],
+     [
+      "svc",
+      "vc",
+      "nearest k",
+      {
+       "p": 0.62
+      }
+     ]
+    ]
+   },
+   "topics": [
+    {
+     "t": "Data modelling and indexing",
+     "what": [
+      "Model from the queries, not the nouns. List how the data will be read and written, then shape tables and keys so the common reads are cheap. Normalise to protect integrity on writes, and denormalise where reads would otherwise need many joins.",
+      "An index is a sorted copy of some columns that lets the database jump to rows instead of scanning. B-trees handle equality, ranges and sorting. Every index speeds some reads and slows every write."
+     ],
+     "facts": [
+      "Composite index (a, b) helps queries on a, or a and b, but not b alone. That is the leftmost prefix rule",
+      "A covering index holds every column a query needs, so the table is never touched",
+      "Partial indexes cover only rows matching a condition",
+      "LSM trees (Cassandra, RocksDB) trade read work for very fast writes"
+     ],
+     "trap": "Indexing a column with few distinct values, such as status, on its own. The database will often ignore it."
+    },
+    {
+     "t": "ACID and isolation levels",
+     "what": [
+      "ACID means a transaction is all or nothing (atomic), leaves the data valid (consistent), behaves as if it ran alone to a defined degree (isolated), and survives a crash once committed (durable).",
+      "Isolation is the one with settings. Read Committed, Postgres's default, never shows uncommitted data but lets two transactions read the same row and both write, so one update can be lost. Repeatable Read gives each transaction a snapshot but allows write skew. Serializable prevents all of it at the cost of retries."
+     ],
+     "facts": [
+      "Lost update: two read-modify-write cycles overlap and one result vanishes",
+      "Fix it with one atomic UPDATE ... SET x = x + d WHERE guard, a row lock (SELECT FOR UPDATE), or a version check",
+      "Postgres Serializable aborts conflicting transactions, so the app must retry",
+      "Durability comes from the write-ahead log being flushed before commit returns"
+     ],
+     "trap": "Reading a balance, checking it in code, then writing it back. Two requests at once will overdraw the account."
+    },
+    {
+     "t": "Relational databases",
+     "what": [
+      "PostgreSQL and MySQL give you tables, joins, constraints and transactions, and decades of tooling. They are the right default for anything with relationships and invariants: money, orders, inventory, users.",
+      "They scale further than people expect: a large instance, then read replicas, then partitioning tables by time or tenant, then sharding with tools like Citus or Vitess."
+     ],
+     "facts": [
+      "Postgres uses MVCC, so old row versions need vacuuming",
+      "MySQL InnoDB stores rows clustered by primary key",
+      "Constraints (unique, foreign key, check) enforce rules even when code is wrong",
+      "Postgres partitioning splits a table on one server. Sharding splits it across servers"
+     ],
+     "trap": "Rejecting SQL because the system is \"big\". Start there and name the specific limit that would make you move."
+    },
+    {
+     "t": "Document databases",
+     "what": [
+      "MongoDB and similar stores keep JSON-like documents. You nest data that is read together, such as a product with its variants, and each document can have its own shape.",
+      "A write to one document is atomic. Multi-document transactions exist but cost more, so model so that one operation touches one document."
+     ],
+     "facts": [
+      "Good for catalogues, content, profiles and settings with varied fields",
+      "Embed what you read together. Reference what grows without bound",
+      "Index the fields you filter on, as in any database",
+      "Postgres JSONB covers many of the same cases inside a relational database"
+     ],
+     "trap": "Forcing highly relational data with many joins into documents, then rebuilding joins in application code."
+    },
+    {
+     "t": "Key-value stores",
+     "what": [
+      "DynamoDB stores items by a partition key, optionally sorted by a sort key, and answers single-key reads and writes in milliseconds at almost any scale. You design the table around access patterns, often one table for many entity types.",
+      "Secondary indexes give alternative ways in. Conditional writes let you say \"only if this attribute equals that\", which is how you get idempotency and optimistic concurrency."
+     ],
+     "facts": [
+      "Partition key spreads load. A hot key overloads one partition",
+      "Sort key enables range queries within one partition",
+      "Global secondary indexes are eventually consistent",
+      "Redis is a key-value store in memory, with rich data types and optional persistence"
+     ],
+     "trap": "Designing the DynamoDB table first and discovering a query you can't answer. List access patterns before the schema."
+    },
+    {
+     "t": "Wide-column databases",
+     "what": [
+      "Cassandra spreads rows across nodes by partition key and keeps rows within a partition sorted by clustering columns. Writes go to a commit log and memory, so it absorbs enormous write volume. Nodes are equal, with no leader, and you choose consistency per query.",
+      "You write one table per query. A chat app stores messages by chat ID, sorted newest first, so \"latest 50 messages in this chat\" is one partition read."
+     ],
+     "facts": [
+      "Consistency per query: ONE, QUORUM or ALL",
+      "Bucket partitions by time so none grows forever, for example (chat_id, month)",
+      "Deletes write tombstones, which slow reads until compaction",
+      "No joins and limited secondary indexes. Denormalise on purpose"
+     ],
+     "trap": "Using Cassandra for data that needs transactions across rows, such as balances or inventory."
+    },
+    {
+     "t": "Object storage",
+     "what": [
+      "S3 stores files (objects) by key with effectively no size limit and extreme durability. It is not a file system: you put and get whole objects, and there are no in-place edits.",
+      "Keep file bytes in S3 and their metadata in a database. Let clients upload and download directly with presigned URLs, so large files never pass through your servers."
+     ],
+     "facts": [
+      "Designed for eleven nines of durability",
+      "Multipart upload for large files, with resumable parts",
+      "Lifecycle rules move old objects to cheaper storage classes",
+      "Object Lock makes objects immutable for compliance",
+      "Put a CDN in front for public or hot content"
+     ],
+     "trap": "Uploading user files through your API servers. It ties up threads and bandwidth for no benefit."
+    },
+    {
+     "t": "Full-text search",
+     "what": [
+      "Elasticsearch and OpenSearch build an inverted index: for each word, the list of documents containing it. Analysers split, lowercase and stem text, and results are ranked by relevance (BM25).",
+      "The search index is never the source of truth. Feed it from your database through change data capture or an outbox, and accept it is about a second behind."
+     ],
+     "facts": [
+      "New documents become searchable after a refresh, about 1 second by default",
+      "Shards spread an index across nodes. Replicas add read capacity",
+      "Good for text, filters, facets, autocomplete and geo queries",
+      "Rebuild from the source of truth when mappings change"
+     ],
+     "trap": "Writing to the database and the search index from the app in the same request. One write fails and they drift apart forever."
+    },
+    {
+     "t": "Vector search",
+     "what": [
+      "An embedding model turns text or images into vectors, so that similar things sit close together. Vector search finds the nearest vectors to a query, which powers semantic search, recommendations and retrieval for LLM apps.",
+      "Exact search compares against every vector and is slow at scale, so stores use approximate indexes such as HNSW or IVF that trade a little recall for a lot of speed."
+     ],
+     "facts": [
+      "Similarity is usually cosine or dot product",
+      "HNSW: fast and accurate, memory hungry. IVF: lighter, needs tuning",
+      "pgvector adds this to Postgres. Pinecone and others are dedicated services",
+      "Hybrid search blends keyword and vector scores and usually beats either alone"
+     ],
+     "trap": "Filtering after the vector search, which can leave too few results. Filter inside the index or over-fetch."
+    }
+   ],
+   "quiz": [
+    [
+     "An index on (user_id, created_at). Does WHERE created_at > X use it well?",
+     "No. Without user_id the leftmost column isn't constrained, so the index can't be used for a range on created_at alone. Add a separate index if you need it."
+    ],
+    [
+     "Two transactions each read balance 100 and write balance minus 80 under Read Committed. What happens and how do you fix it?",
+     "Both succeed and the account is overdrawn, or one update is lost. Use one conditional UPDATE with a guard, a row lock, or Serializable with retries."
+    ],
+    [
+     "Chat at a million messages a second, mostly reading the latest 50 per chat. Which store?",
+     "A wide-column store such as Cassandra or ScyllaDB, or DynamoDB, partitioned by chat (bucketed by time) and sorted by message time."
+    ],
+    [
+     "Why not write to Postgres and Elasticsearch in the same request handler?",
+     "It is a dual write. If one fails they diverge with no record of it. Use change data capture or an outbox so the index follows the database."
+    ]
+   ],
+   "ex": {
+    "q": "Pick storage for an online shop: orders, product catalogue, carts, product images, search, and \"similar products\".",
+    "a": [
+     "Orders and payments: Postgres, for transactions and constraints",
+     "Catalogue: Postgres with JSONB, or a document store, because products vary in shape",
+     "Carts: DynamoDB or Redis, keyed by user, with a TTL",
+     "Images: S3 behind a CDN, metadata in Postgres",
+     "Search: Elasticsearch fed by change data capture from the catalogue",
+     "Similar products: embeddings in pgvector or a vector service, refreshed when products change"
+    ]
+   }
+  },
+  {
+   "id": "scaling",
+   "n": 5,
+   "short": "Scaling",
+   "title": "Learn how to scale reads and writes",
+   "time": "About 7 hours",
+   "why": "When one database can't keep up, you copy data to serve more reads, split it to absorb more writes, and keep hot data close to users. Each move buys capacity and costs some consistency.",
+   "diagram": {
+    "w": 940,
+    "h": 340,
+    "cap": "Static content comes from the CDN, the app checks Redis before the database, writes go to the primary, and replicas serve reads a little behind.",
+    "nodes": [
+     {
+      "id": "u",
+      "x": 85,
+      "y": 170,
+      "t": "Users"
+     },
+     {
+      "id": "cdn",
+      "x": 270,
+      "y": 65,
+      "t": "CDN",
+      "s": "images · scripts"
+     },
+     {
+      "id": "app",
+      "x": 420,
+      "y": 170,
+      "t": "App tier",
+      "k": "key"
+     },
+     {
+      "id": "rd",
+      "x": 660,
+      "y": 65,
+      "t": "Redis",
+      "s": "cache-aside"
+     },
+     {
+      "id": "pr",
+      "x": 660,
+      "y": 190,
+      "t": "Primary",
+      "s": "all writes"
+     },
+     {
+      "id": "rp",
+      "x": 660,
+      "y": 300,
+      "t": "Read replica",
+      "s": "slightly behind"
+     },
+     {
+      "id": "sh",
+      "x": 880,
+      "y": 190,
+      "t": "Shards",
+      "s": "by user id",
+      "w": 110,
+      "k": "warn"
+     }
+    ],
+    "edges": [
+     [
+      "u",
+      "cdn",
+      "assets"
+     ],
+     [
+      "u",
+      "app",
+      "API"
+     ],
+     [
+      "app",
+      "rd",
+      "get, then set"
+     ],
+     [
+      "app",
+      "pr",
+      "writes"
+     ],
+     [
+      "pr",
+      "rp",
+      "WAL, async"
+     ],
+     [
+      "app",
+      "rp",
+      "reads",
+      {
+       "p": 0.45
+      }
+     ],
+     [
+      "pr",
+      "sh",
+      "then shard",
+      {
+       "dy": -12
+      }
+     ]
+    ]
+   },
+   "topics": [
+    {
+     "t": "Database replication",
+     "what": [
+      "Replication keeps copies of the data on several machines, for more read capacity and for survival. With a single leader, all writes go to one node and stream to followers. Async replication is fast but followers lag, and a failover can lose the last few writes. Sync replication loses nothing but every write waits.",
+      "Multi-leader setups accept writes in several places, usually several regions, and must resolve conflicts. Leaderless systems such as Cassandra write to several nodes and use quorums."
+     ],
+     "facts": [
+      "Replica lag is normally milliseconds, but spikes to seconds or more under load",
+      "Read-your-writes: send a user's reads to the primary for a short window after they write",
+      "Semi-sync waits for one replica, a common middle ground",
+      "Promoting a replica needs fencing, so the old primary can't keep writing"
+     ],
+     "trap": "Assuming replicas are current. A user saves a profile, reloads from a replica, and sees the old one."
+    },
+    {
+     "t": "Partitioning and sharding",
+     "what": [
+      "Partitioning splits data into pieces. Sharding puts those pieces on different machines, so writes and storage scale out. Range partitioning keeps ordered data together but makes the newest range hot. Hash partitioning spreads load evenly but loses range scans.",
+      "The shard key is the decision that matters. It needs many distinct values, even load, and it should match the main query so most requests touch one shard."
+     ],
+     "facts": [
+      "Good keys: user ID, tenant ID, chat ID. Bad keys: country, status, date alone",
+      "Cross-shard joins and transactions are slow or unavailable",
+      "Hot keys (a celebrity) still overload one shard",
+      "Plan resharding from day one, for example many logical shards mapped to few machines"
+     ],
+     "trap": "Sharding by something queries don't use, so every read becomes a scatter to all shards."
+    },
+    {
+     "t": "Consistent hashing",
+     "what": [
+      "With hash mod N, changing N moves almost every key. Consistent hashing puts nodes and keys on a ring, and each key belongs to the next node clockwise. Adding or removing a node moves only about 1/N of the keys.",
+      "Each physical node takes many virtual positions on the ring so load evens out. Rendezvous hashing is an alternative that gives the same property with simpler code."
+     ],
+     "facts": [
+      "Mod N from 10 to 11 nodes moves about 91% of keys. Consistent hashing moves about 9%",
+      "Virtual nodes smooth uneven rings, often 100 or more per server",
+      "Used in Dynamo, Cassandra, cache clusters and load balancers",
+      "Replicate to the next few nodes on the ring for redundancy"
+     ],
+     "trap": "Forgetting that consistent hashing balances keys, not load. A single hot key still lands on one node."
+    },
+    {
+     "t": "Caching strategies",
+     "what": [
+      "Cache-aside is the default: read the cache, and on a miss read the database and fill the cache. Read-through hides that inside the cache layer. Write-through writes the cache and database together. Write-behind writes the cache and flushes later, which is fast but can lose data.",
+      "Cache what is read far more than it changes and is costly to build. Redis offers data structures, persistence and pub/sub. Memcached is a simpler, multi-threaded pure cache."
+     ],
+     "facts": [
+      "Redis answers in well under a millisecond and handles around 100,000 operations a second per node",
+      "Cache hit rate is the number to watch",
+      "Local in-process caches are fastest but hold stale copies on every server",
+      "Set a TTL on everything as a safety net"
+     ],
+     "trap": "Caching data that must be exact, such as a balance, without a plan for invalidation."
+    },
+    {
+     "t": "Eviction, invalidation and stampedes",
+     "what": [
+      "Eviction is what the cache throws out when full: least recently used, least frequently used, or whatever expires first. Invalidation is removing data that changed. Delete the key on write rather than updating it, so a slow writer can't put an old value back.",
+      "A stampede happens when a hot key expires and thousands of requests miss at once and all hit the database. Collapse them so one request rebuilds the value and the rest wait for it."
+     ],
+     "facts": [
+      "Request coalescing (singleflight) lets one caller refresh while others share the result",
+      "Add random jitter to TTLs so keys don't all expire together",
+      "Serve stale while revalidating in the background",
+      "Change data capture can drive invalidation from the database itself"
+     ],
+     "trap": "A race where a reader loads the old value, the writer deletes the key, then the reader writes the old value back. Short TTLs or versioned values limit the damage."
+    },
+    {
+     "t": "CDNs",
+     "what": [
+      "A CDN keeps copies of content at edge locations near users: images, scripts, video segments, even some API responses. A miss goes to your origin, and the edge keeps the answer for the time your Cache-Control header allows.",
+      "Put a version or hash in file names so you never need to purge, and use signed URLs for private content."
+     ],
+     "facts": [
+      "Pull CDNs fetch from origin on a miss. Push CDNs are loaded ahead of time",
+      "Cache-Control max-age and s-maxage set browser and edge lifetimes",
+      "An origin shield adds a mid-tier cache so misses don't all reach your servers",
+      "Cloudflare and CloudFront also absorb DDoS traffic"
+     ],
+     "trap": "Caching a personalised response at the edge and showing one user's page to another."
+    }
+   ],
+   "quiz": [
+    [
+     "A user updates their profile and still sees the old one. Why, and how do you fix it?",
+     "Their read hit a lagging replica. Route that user's reads to the primary for a short window after a write, or wait until the replica has caught up to the write's position."
+    ],
+    [
+     "Going from 10 to 11 cache nodes, how many keys move with mod N, and with consistent hashing?",
+     "Mod N moves about 10 out of 11 keys (91%). Consistent hashing moves about 1 in 11 (9%)."
+    ],
+    [
+     "A celebrity's post is read a million times a second. What do you do?",
+     "Copy the hot key under several suffixes across shards, cache it in each server's memory, serve it through the CDN, and coalesce misses."
+    ],
+    [
+     "On a write, should you update the cache or delete the key?",
+     "Delete it. Updating can race with another writer and leave a stale value. The next read refills it from the database."
+    ]
+   ],
+   "ex": {
+    "q": "Product pages get 10,000 reads a second and 50 writes a second. Prices must be fresh within a minute. Design the caching.",
+    "a": [
+     "Images and scripts from a CDN with hashed file names and long lifetimes",
+     "Page data cache-aside in Redis with a 60 second TTL plus jitter",
+     "Delete the product's key whenever it is edited, so most changes show at once",
+     "Singleflight on misses so a hot product never stampedes the database",
+     "If prices change often, cache them separately with a shorter TTL than the description"
+    ]
+   }
+  },
+  {
+   "id": "async",
+   "n": 6,
+   "short": "Async",
+   "title": "Learn asynchronous processing",
+   "time": "About 7 hours",
+   "why": "Not everything needs to happen while the user waits. Queues and logs let you absorb spikes, retry safely and let many systems react to one event, as long as you are honest about ordering and duplicates.",
+   "diagram": {
+    "w": 940,
+    "h": 330,
+    "cap": "Top: a queue hands each job to one worker and moves poison messages aside. Bottom: a Kafka log keeps events so every consumer group reads at its own pace and can replay.",
+    "nodes": [
+     {
+      "id": "p1",
+      "x": 90,
+      "y": 75,
+      "t": "Order service"
+     },
+     {
+      "id": "q",
+      "x": 330,
+      "y": 75,
+      "t": "SQS queue"
+     },
+     {
+      "id": "w",
+      "x": 570,
+      "y": 75,
+      "t": "Email workers",
+      "s": "scale on depth"
+     },
+     {
+      "id": "dlq",
+      "x": 820,
+      "y": 75,
+      "t": "Dead-letter queue",
+      "s": "after 5 tries",
+      "k": "warn"
+     },
+     {
+      "id": "p2",
+      "x": 90,
+      "y": 255,
+      "t": "Producers"
+     },
+     {
+      "id": "k",
+      "x": 330,
+      "y": 255,
+      "t": "Kafka topic",
+      "s": "12 partitions",
+      "k": "key"
+     },
+     {
+      "id": "g1",
+      "x": 570,
+      "y": 205,
+      "t": "Billing group"
+     },
+     {
+      "id": "g2",
+      "x": 570,
+      "y": 300,
+      "t": "Flink job",
+      "s": "windowed counts"
+     }
+    ],
+    "edges": [
+     [
+      "p1",
+      "q",
+      "send"
+     ],
+     [
+      "q",
+      "w",
+      "delete on ack"
+     ],
+     [
+      "w",
+      "dlq",
+      "poison"
+     ],
+     [
+      "p2",
+      "k",
+      "append"
+     ],
+     [
+      "k",
+      "g1",
+      "own offsets"
+     ],
+     [
+      "k",
+      "g2",
+      "own offsets"
+     ]
+    ]
+   },
+   "topics": [
+    {
+     "t": "Message queues",
+     "what": [
+      "A queue such as SQS or RabbitMQ holds tasks until a worker takes one. Each message goes to one worker, and is deleted once the worker acknowledges it. If the worker dies, the message becomes visible again and someone else retries it.",
+      "Queues decouple the request from slow work, smooth out spikes, and let you scale workers on queue depth."
+     ],
+     "facts": [
+      "SQS standard: at-least-once, best-effort order. FIFO: ordered per message group, with dedupe",
+      "Visibility timeout must exceed the longest processing time",
+      "RabbitMQ routes through exchanges and binding keys",
+      "Good for emails, thumbnails, exports, any background job"
+     ],
+     "trap": "Making the handler non-idempotent. At-least-once means some messages will run twice."
+    },
+    {
+     "t": "Publish/subscribe",
+     "what": [
+      "Pub/sub sends one message to every subscriber instead of one worker. SNS pushes to subscribers such as queues, functions or HTTP endpoints. The classic AWS pattern is SNS fanning out into one SQS queue per consumer, so each consumer gets its own copy and retries independently.",
+      "Redis pub/sub is fire-and-forget: if nobody is listening, the message is gone."
+     ],
+     "facts": [
+      "SNS to many SQS queues: fan-out with independent retries",
+      "Subscribers can filter by message attributes",
+      "Pub/sub alone doesn't keep history. Use a log if you need replay",
+      "Good for \"order placed, tell billing, email and analytics\""
+     ],
+     "trap": "Relying on Redis pub/sub for anything that must not be lost."
+    },
+    {
+     "t": "Event streaming with Kafka",
+     "what": [
+      "Kafka is an append-only log split into partitions. Consumers track their own position (offset), so many groups can read the same events at their own pace, and anyone can rewind and replay while the data is retained.",
+      "Order is guaranteed only within a partition, so you key events by the thing that needs ordering, such as an order or account ID. Parallelism is capped by partition count."
+     ],
+     "facts": [
+      "A queue deletes on ack. A log keeps events for days or forever",
+      "One partition is read by at most one consumer in a group",
+      "Compacted topics keep the latest value per key",
+      "Throughput scales with partitions and batching"
+     ],
+     "trap": "Committing offsets before processing (data loss on crash) or committing after every message (slow). Commit after processing, in batches."
+    },
+    {
+     "t": "Stream processing",
+     "what": [
+      "Flink, Kafka Streams and Spark Streaming run continuous computations over events: counts per minute, joins between streams, fraud rules. They keep state, such as running totals, and checkpoint it so a crash doesn't lose or double count.",
+      "Windows group events by time. Event time (when it happened) differs from processing time (when you saw it), and watermarks decide how long to wait for late events."
+     ],
+     "facts": [
+      "Tumbling windows don't overlap. Sliding windows do. Session windows end after a gap",
+      "Checkpoints plus replayable sources give exactly-once state",
+      "Late data: wait for the watermark, then update or drop",
+      "Typical uses: ad click counts, live dashboards, anomaly detection"
+     ],
+     "trap": "Counting by processing time, so a delayed batch of events lands in the wrong minute."
+    },
+    {
+     "t": "Ordering and delivery guarantees",
+     "what": [
+      "At-most-once acknowledges before processing, so a crash loses the message. At-least-once processes then acknowledges, so a crash causes a duplicate. That is the usual choice. Exactly-once in practice means at-least-once delivery plus idempotent processing.",
+      "Ordering costs throughput, so only order what needs it: per user, per order, per account. The outbox pattern makes \"update the database and publish an event\" safe: write the event to a table in the same transaction, and relay it afterwards."
+     ],
+     "facts": [
+      "Ordering is per partition or message group, never global at scale",
+      "A sequence number per entity lets consumers drop stale updates",
+      "Outbox plus change data capture avoids dual writes",
+      "Exactly-once to an external system needs an idempotency key on that system"
+     ],
+     "trap": "Claiming exactly-once delivery across a network. Say at-least-once with idempotent handling."
+    },
+    {
+     "t": "Backpressure and dead-letter queues",
+     "what": [
+      "Backpressure is how a slow consumer tells producers to slow down instead of letting queues grow until memory runs out. Bounded queues can block, reject, or drop the oldest item, depending on whether the data still matters.",
+      "A dead-letter queue takes messages that keep failing, so one bad message doesn't block everything behind it. Alert on it and build a way to replay."
+     ],
+     "facts": [
+      "Bound every in-memory queue",
+      "Drop old data when only the latest matters, such as prices. Never drop money",
+      "Limit concurrency per downstream, and shed load by priority",
+      "DLQ after a fixed number of attempts, with a replay tool"
+     ],
+     "trap": "An unbounded buffer. It hides the problem until the process runs out of memory."
+    }
+   ],
+   "quiz": [
+    [
+     "Queue or Kafka for \"send a welcome email\"? And for \"every service needs order events, with 7 days of replay\"?",
+     "SQS for the email, because it is one job for one worker. Kafka for order events, because many groups read them independently and can replay."
+    ],
+    [
+     "A consumer group has 12 consumers and the topic has 8 partitions. What happens?",
+     "Four consumers sit idle. Parallelism is capped at the number of partitions."
+    ],
+    [
+     "Can you get exactly-once delivery to an external HTTP API?",
+     "Not truly. Deliver at least once and have the receiver dedupe on an idempotency key, which gives an exactly-once effect."
+    ],
+    [
+     "A poison message keeps failing at the head of a partition. What are your options?",
+     "Retry a fixed number of times, then move it to a dead-letter queue or park it per key, record it, and keep the partition moving."
+    ]
+   ],
+   "ex": {
+    "q": "An order is placed. Billing, email, inventory and analytics all need to react. Design the flow.",
+    "a": [
+     "Save the order and an outbox row in one transaction",
+     "A relay or change data capture publishes order events to Kafka, keyed by order ID",
+     "Each concern is its own consumer group with idempotent handlers",
+     "Failures retry with backoff, then go to a dead-letter queue with alerts",
+     "Analytics reads the same topic later or replays it, without touching the order database"
+    ]
+   }
+  },
+  {
+   "id": "distributed",
+   "n": 7,
+   "short": "Distributed",
+   "title": "Understand distributed systems",
+   "time": "About 6 hours",
+   "why": "Once data lives on several machines, networks split, clocks disagree and nodes pause. This module is the vocabulary for what you give up and how systems still agree on one answer.",
+   "diagram": {
+    "w": 860,
+    "h": 290,
+    "cap": "Raft with three nodes. The leader commits a write once a majority has it, so it keeps working while one follower is cut off.",
+    "nodes": [
+     {
+      "id": "c",
+      "x": 90,
+      "y": 145,
+      "t": "Client"
+     },
+     {
+      "id": "l",
+      "x": 330,
+      "y": 145,
+      "t": "Leader",
+      "s": "term 7",
+      "k": "key"
+     },
+     {
+      "id": "f1",
+      "x": 620,
+      "y": 65,
+      "t": "Follower",
+      "s": "has entry 42"
+     },
+     {
+      "id": "f2",
+      "x": 620,
+      "y": 225,
+      "t": "Follower",
+      "s": "cut off",
+      "k": "warn"
+     }
+    ],
+    "edges": [
+     [
+      "c",
+      "l",
+      "write x = 5"
+     ],
+     [
+      "l",
+      "f1",
+      "append entry 42"
+     ],
+     [
+      "l",
+      "f2",
+      "unreachable",
+      {
+       "dash": 1
+      }
+     ]
+    ]
+   },
+   "topics": [
+    {
+     "t": "CAP and PACELC",
+     "what": [
+      "CAP says that during a network partition a system must choose between consistency (every read sees the latest write, or fails) and availability (every request gets an answer, maybe stale). Partitions are not optional, so the real choice is what to do when one happens.",
+      "PACELC adds the everyday case: if there is a Partition, choose Availability or Consistency, Else choose Latency or Consistency. Most of the time you are trading latency for consistency, not surviving a split."
+     ],
+     "facts": [
+      "CP examples: etcd, ZooKeeper, Spanner. They refuse some requests during a split",
+      "AP examples: Cassandra and DynamoDB by default. They answer and reconcile later",
+      "DynamoDB is roughly PA/EL. Spanner is PC/EC",
+      "Choose per feature, not per company"
+     ],
+     "trap": "\"Pick two of three.\" You can't opt out of partitions, so CA isn't a real choice for a distributed system."
+    },
+    {
+     "t": "Strong vs eventual consistency",
+     "what": [
+      "Strong consistency (linearisability) makes the system behave like one copy: once a write is acknowledged, every read sees it. Eventual consistency only promises that replicas converge if writes stop.",
+      "Between them sit useful guarantees: read-your-writes (you see your own changes), monotonic reads (you never go back in time), and causal consistency (replies never appear before the message they answer)."
+     ],
+     "facts": [
+      "Strong: balances, inventory, unique usernames, locks",
+      "Eventual: like counts, feeds, view counts, search indexes",
+      "Read-your-writes is often all a user actually notices",
+      "Strong consistency across regions costs a cross-region round trip per write"
+     ],
+     "trap": "Making everything strongly consistent \"to be safe\" and paying latency on features that didn't need it."
+    },
+    {
+     "t": "Quorums and leader election",
+     "what": [
+      "With N replicas, write to W of them and read from R. If R + W is greater than N, every read overlaps at least one replica holding the latest acknowledged write. N = 3, W = 2, R = 2 is the classic setting.",
+      "Many systems instead elect one leader to order writes. Election uses consensus or a lease from a coordination service. A new leader gets a higher epoch or term, and storage rejects writes carrying an older one. That is a fencing token."
+     ],
+     "facts": [
+      "R + W > N gives overlap. W = N makes writes fragile. R = 1 makes reads fast but possibly stale",
+      "Sloppy quorums and hinted handoff keep writes flowing during failures, at a consistency cost",
+      "Leases expire, so a leader must renew before its time runs out",
+      "Fencing tokens stop a paused old leader from doing damage"
+     ],
+     "trap": "Trusting a lock or lease alone. A process can pause for garbage collection, wake up past its lease, and still write."
+    },
+    {
+     "t": "Consensus with Raft and Paxos",
+     "what": [
+      "Consensus gets several nodes to agree on one ordered log, even when some crash. Raft elects a leader with randomised timeouts, the leader appends entries and replicates them, and an entry is committed once a majority has stored it. Every node applies committed entries in the same order, so they reach the same state.",
+      "Paxos solves the same problem and came first, but is harder to implement. Raft is used in etcd, Consul, CockroachDB and Kafka's KRaft mode."
+     ],
+     "facts": [
+      "2f + 1 nodes tolerate f failures: 3 survive 1, 5 survive 2",
+      "Writes need a majority round trip, so put nodes close together or pay the latency",
+      "The log plus snapshots lets a node rebuild state after a restart",
+      "Deterministic state machines make every replica compute the same result"
+     ],
+     "trap": "Running an even number of nodes. Four tolerate one failure, the same as three, at higher cost."
+    },
+    {
+     "t": "Distributed coordination",
+     "what": [
+      "ZooKeeper and etcd are small, strongly consistent stores for coordination: configuration, service discovery, leader election and locks. Clients hold sessions or leases, and watch keys to hear about changes.",
+      "They are built for small, critical data, not for bulk storage. Kafka moved its own coordination from ZooKeeper into Raft (KRaft) to drop the extra system."
+     ],
+     "facts": [
+      "Ephemeral nodes or leases vanish when the client dies, which frees locks and leadership",
+      "Watches push changes instead of polling",
+      "Kubernetes keeps all cluster state in etcd",
+      "Keep values small and write rates modest"
+     ],
+     "trap": "Using a coordination store as a general database. It is deliberately slow and small."
+    },
+    {
+     "t": "Distributed transactions",
+     "what": [
+      "Two-phase commit asks every participant to prepare, then tells all of them to commit only if every one voted yes. It gives atomicity across systems but blocks if the coordinator dies after prepare, and it holds locks the whole time.",
+      "A saga breaks the work into local transactions, each with a compensating action that undoes it. If step three fails, steps two and one are compensated. Sagas need idempotent steps and visible pending states."
+     ],
+     "facts": [
+      "2PC: used inside databases and by Spanner. Rare across microservices",
+      "Saga orchestration: one coordinator calls each step. Choreography: steps react to events",
+      "Compensation is a new action (a refund), not a rollback",
+      "Pending states make partial progress visible, for example \"reserved\" before \"booked\""
+     ],
+     "trap": "Calling a saga atomic. Other users can see the in-between states, so design for them."
+    }
+   ],
+   "quiz": [
+    [
+     "N = 5 and W = 3. What R gives reads that see the latest write?",
+     "R of at least 3, because R + W must be greater than N."
+    ],
+    [
+     "Why use an odd number of Raft nodes?",
+     "A majority of 4 is 3, so 4 nodes still tolerate only 1 failure, like 3 nodes, while costing more. 5 tolerate 2."
+    ],
+    [
+     "A transfer between two services with separate databases. Two-phase commit or a saga?",
+     "Usually a saga: debit with a pending state, credit, then confirm, with compensation and idempotency keys. Or keep both balances in one ledger database."
+    ],
+    [
+     "An old leader pauses for garbage collection, wakes up and writes. How do you stop it?",
+     "Fencing tokens. Each new leader gets a higher epoch, and storage rejects any write carrying a lower one."
+    ]
+   ],
+   "ex": {
+    "q": "A nightly job must run exactly once across ten servers. Design it.",
+    "a": [
+     "Take a lease with a conditional write in etcd or DynamoDB, with a TTL longer than the job",
+     "The lease returns a fencing token that increases each time",
+     "The job passes the token on every write, and storage rejects stale tokens",
+     "Make the job idempotent anyway, keyed by run date, so a retry is harmless",
+     "Alert if no run completed by a deadline"
+    ]
+   }
+  },
+  {
+   "id": "patterns",
+   "n": 8,
+   "short": "Patterns",
+   "title": "Learn common design patterns",
+   "time": "About 6 hours",
+   "why": "These patterns come up in almost every design. Interviewers mostly want to know when each one applies and what it costs, not just its name.",
+   "diagram": {
+    "w": 960,
+    "h": 300,
+    "cap": "Hybrid fan-out. Normal users' posts are pushed into followers' timelines when written. Celebrities' posts are pulled and merged when a reader asks.",
+    "nodes": [
+     {
+      "id": "a",
+      "x": 95,
+      "y": 70,
+      "t": "Normal user posts",
+      "w": 160
+     },
+     {
+      "id": "cb",
+      "x": 95,
+      "y": 230,
+      "t": "Celebrity posts",
+      "w": 160
+     },
+     {
+      "id": "fo",
+      "x": 340,
+      "y": 70,
+      "t": "Fan-out workers"
+     },
+     {
+      "id": "tl",
+      "x": 590,
+      "y": 70,
+      "t": "Timeline cache",
+      "s": "post IDs per user"
+     },
+     {
+      "id": "ps",
+      "x": 340,
+      "y": 230,
+      "t": "Posts store"
+     },
+     {
+      "id": "fs",
+      "x": 590,
+      "y": 230,
+      "t": "Feed service",
+      "s": "merge and rank",
+      "k": "key"
+     },
+     {
+      "id": "r",
+      "x": 850,
+      "y": 230,
+      "t": "Reader"
+     }
+    ],
+    "edges": [
+     [
+      "a",
+      "fo",
+      "new post"
+     ],
+     [
+      "fo",
+      "tl",
+      "push ID to followers"
+     ],
+     [
+      "cb",
+      "ps",
+      "write once"
+     ],
+     [
+      "fs",
+      "tl",
+      "read IDs"
+     ],
+     [
+      "fs",
+      "ps",
+      "pull celebrity posts"
+     ],
+     [
+      "r",
+      "fs",
+      "GET /feed"
+     ]
+    ]
+   },
+   "topics": [
+    {
+     "t": "Fan-out on read vs on write",
+     "what": [
+      "Fan-out on write pushes each new post into every follower's timeline when it is posted. Reads are fast because the timeline is ready, but a user with 50 million followers makes 50 million writes per post.",
+      "Fan-out on read builds the timeline when someone opens it, by fetching recent posts from everyone they follow. Writes are cheap, reads are slow. Most real feeds are hybrid: push for normal accounts, pull for celebrities, merge at read time."
+     ],
+     "facts": [
+      "Timelines store post IDs, not posts",
+      "Cap each timeline, for example the latest 500 IDs",
+      "Skip fan-out to inactive users and build their feed on demand",
+      "Ranking happens after the merge"
+     ],
+     "trap": "Pure fan-out on write with no special case for celebrities."
+    },
+    {
+     "t": "Rate limiting and throttling",
+     "what": [
+      "A rate limiter caps how many requests a caller may make. Token bucket is the usual choice: tokens refill at a steady rate up to a cap, each request spends one, and short bursts are allowed. Leaky bucket smooths output to a fixed rate. Fixed windows are simple but allow double bursts at the boundary. Sliding windows fix that.",
+      "Across many servers, keep counters in Redis and update them atomically. Throttling slows callers down instead of rejecting them."
+     ],
+     "facts": [
+      "Token bucket: capacity sets the burst, refill rate sets the average",
+      "Sliding window counter approximates exactness with little memory",
+      "Return 429 with Retry-After and rate-limit headers",
+      "Limit by API key, user or IP, and decide whether to fail open or closed if Redis is down"
+     ],
+     "trap": "A read-then-write counter in Redis. Two servers race. Use INCR with expiry, or a Lua script."
+    },
+    {
+     "t": "Idempotency and deduplication",
+     "what": [
+      "An operation is idempotent if doing it twice has the same effect as once. Networks force retries, so anything that moves money or creates things must be idempotent.",
+      "The client sends an idempotency key. The server stores the key with the result under a unique constraint, and a repeat returns the saved result instead of acting again. Consumers dedupe the same way, on a message ID."
+     ],
+     "facts": [
+      "PUT and DELETE are naturally idempotent. POST needs a key",
+      "Store key, request hash and response together, in the same transaction as the effect",
+      "Reject a reused key with a different request body",
+      "Expire keys after a window, such as 24 hours"
+     ],
+     "trap": "Checking \"have I seen this key?\" and then acting, in two steps. Two retries arrive together and both act. Use a unique constraint."
+    },
+    {
+     "t": "Circuit breakers and bulkheads",
+     "what": [
+      "A circuit breaker watches calls to a dependency. After too many failures it opens and fails fast instead of waiting on timeouts. After a pause it lets a few trial calls through (half-open), and closes again if they succeed.",
+      "A bulkhead gives each dependency or tenant its own pool of threads, connections or concurrency, so one failing part can't use up everything."
+     ],
+     "facts": [
+      "Closed: calls flow. Open: fail fast. Half-open: test with a few calls",
+      "Return a fallback when open: cached data, a default, or a clear error",
+      "Bulkheads: separate pools per dependency, per tenant, or per priority",
+      "Pair both with timeouts"
+     ],
+     "trap": "One shared connection pool for every downstream. One slow dependency holds every connection and takes the whole service down."
+    },
+    {
+     "t": "Retries, exponential backoff and jitter",
+     "what": [
+      "Retry only failures that might succeed next time, such as timeouts, 503s and unavailable errors, and only operations that are idempotent. Wait longer after each failure: double the delay each time up to a cap.",
+      "Add random jitter so thousands of clients don't retry in the same instant and knock the service over again as it recovers."
+     ],
+     "facts": [
+      "Full jitter: wait a random time between 0 and the current backoff",
+      "Cap attempts and total time. Use a retry budget per service",
+      "Don't retry at every layer, or retries multiply",
+      "Every call needs a timeout shorter than its caller's"
+     ],
+     "trap": "Retrying a non-idempotent payment call after a timeout. The first one may have worked."
+    },
+    {
+     "t": "CQRS and event sourcing",
+     "what": [
+      "CQRS splits the model you write to from the models you read from. Writes go through one place that enforces the rules. Reads come from projections shaped for each screen, updated from the writes.",
+      "Event sourcing stores every change as an event and treats current state as the result of replaying them. You get a full audit trail and can rebuild any view, at the cost of complexity, eventual consistency of reads and versioning old events."
+     ],
+     "facts": [
+      "Snapshots speed up rebuilding state from a long log",
+      "Projections are disposable. Rebuild them from events",
+      "Event schemas live forever, so version them carefully",
+      "Many systems use a ledger (append-only journal) without full event sourcing"
+     ],
+     "trap": "Adopting event sourcing for a simple CRUD app. It is a big cost that needs a clear reason, such as audit or replay."
+    }
+   ],
+   "quiz": [
+    [
+     "A celebrity with 50 million followers posts. What does fan-out on write cost?",
+     "50 million timeline writes for one post. Treat celebrities as pull and merge their posts at read time."
+    ],
+    [
+     "A token bucket holds 10 and refills at 1 a second. A client is idle for a minute, then sends 15 requests at once. What happens?",
+     "10 are accepted and 5 rejected. The bucket never holds more than its capacity."
+    ],
+    [
+     "Why add jitter to backoff?",
+     "Without it, clients that failed together retry together, creating waves that hit a recovering service at the same moment."
+    ],
+    [
+     "A payment POST times out, but the server actually processed it. Is a retry safe?",
+     "Only if it carries the same idempotency key. The server then returns the stored result instead of charging again."
+    ]
+   ],
+   "ex": {
+    "q": "Design rate limiting for an API with 10 million users, 100 requests a minute each, served by 50 gateway servers.",
+    "a": [
+     "Token bucket per API key, stored in a Redis cluster sharded by key",
+     "Atomic refill and spend in one Lua script",
+     "Optional small local allowance per gateway to cut Redis calls, accepting slight overshoot",
+     "Return 429 with Retry-After and remaining-quota headers",
+     "Decide on failure: fail open for normal traffic, fail closed for costly endpoints"
+    ]
+   }
+  },
+  {
+   "id": "production",
+   "n": 9,
+   "short": "Production",
+   "title": "Learn how systems survive production",
+   "time": "About 6 hours",
+   "why": "A design is only finished when you can see it working, notice when it isn't, change it safely and recover from losing a region. Senior interviews spend real time here.",
+   "diagram": {
+    "w": 940,
+    "h": 300,
+    "cap": "The service emits three signals. Metrics feed dashboards and SLO alerts, structured logs go to a central store, and traces show where time goes across services.",
+    "nodes": [
+     {
+      "id": "s",
+      "x": 90,
+      "y": 150,
+      "t": "Service",
+      "k": "key"
+     },
+     {
+      "id": "pm",
+      "x": 340,
+      "y": 60,
+      "t": "Prometheus",
+      "s": "scrapes metrics"
+     },
+     {
+      "id": "lg",
+      "x": 340,
+      "y": 150,
+      "t": "CloudWatch",
+      "s": "JSON logs"
+     },
+     {
+      "id": "ot",
+      "x": 340,
+      "y": 245,
+      "t": "OTel collector",
+      "s": "spans"
+     },
+     {
+      "id": "gf",
+      "x": 600,
+      "y": 60,
+      "t": "Grafana",
+      "s": "dashboards"
+     },
+     {
+      "id": "am",
+      "x": 600,
+      "y": 150,
+      "t": "Alertmanager",
+      "s": "burn-rate pages"
+     },
+     {
+      "id": "tp",
+      "x": 600,
+      "y": 245,
+      "t": "Tempo or Jaeger",
+      "s": "trace search"
+     },
+     {
+      "id": "oc",
+      "x": 850,
+      "y": 150,
+      "t": "On-call",
+      "k": "warn"
+     }
+    ],
+    "edges": [
+     [
+      "s",
+      "pm",
+      "/metrics"
+     ],
+     [
+      "s",
+      "lg",
+      "with trace ID"
+     ],
+     [
+      "s",
+      "ot",
+      "spans"
+     ],
+     [
+      "pm",
+      "gf",
+      "query"
+     ],
+     [
+      "pm",
+      "am",
+      "SLO rules"
+     ],
+     [
+      "ot",
+      "tp",
+      "export"
+     ],
+     [
+      "am",
+      "oc",
+      "page"
+     ]
+    ]
+   },
+   "topics": [
+    {
+     "t": "Metrics and dashboards",
+     "what": [
+      "Metrics are numbers over time: counters, gauges and histograms. Prometheus scrapes them from each service and Grafana draws them. For services, watch RED: rate, errors and duration. For resources, watch USE: utilisation, saturation and errors.",
+      "Alert on what users feel (error rate, latency) rather than on causes (CPU), and keep dashboards focused on a few questions."
+     ],
+     "facts": [
+      "The four golden signals: latency, traffic, errors, saturation",
+      "Use histograms for latency so you can compute percentiles",
+      "Labels multiply series. Never label by user ID or request ID",
+      "Queue depth and consumer lag are the key metrics for async systems"
+     ],
+     "trap": "Alerting on every cause. Noisy alerts get ignored, and then the real one is missed."
+    },
+    {
+     "t": "Centralised logging",
+     "what": [
+      "Logs from every instance go to one place, such as CloudWatch, Elasticsearch or Loki, so you can search across services. Write structured JSON with consistent fields, and include the request or trace ID on every line so one request can be followed end to end."
+     ],
+     "facts": [
+      "Log levels, with debug sampled or off in production",
+      "Retention and volume drive cost. Decide both up front",
+      "Never log secrets, tokens or personal data",
+      "Logs answer \"what happened to this request\". Metrics answer \"how often\""
+     ],
+     "trap": "Logging whole request bodies, including card numbers or personal data. It becomes a compliance incident."
+    },
+    {
+     "t": "Distributed tracing",
+     "what": [
+      "A trace follows one request through every service. Each step is a span with a start, an end and attributes, and the trace context travels in headers (W3C traceparent). OpenTelemetry provides the SDKs and a collector that exports to Jaeger, Tempo or X-Ray.",
+      "Tracing is how you find which of twenty downstream calls made a request slow."
+     ],
+     "facts": [
+      "Head sampling decides at the start. Tail sampling keeps slow or failed traces",
+      "Propagate context through queues too, in message headers",
+      "Link logs and traces with the trace ID",
+      "Instrument at the framework level first, then add spans where it matters"
+     ],
+     "trap": "Sampling 1% at the head and never capturing the rare slow requests you actually care about."
+    },
+    {
+     "t": "SLIs, SLOs and error budgets",
+     "what": [
+      "An SLI is a measurement, such as the share of requests that succeed in under 300 ms. An SLO is the target for it, such as 99.9% over 28 days. An SLA is a contract with penalties, set looser than the SLO.",
+      "The error budget is what the SLO allows you to fail. While budget remains, ship. When it is spent, slow releases and fix reliability."
+     ],
+     "facts": [
+      "99.9% over a month allows about 43 minutes of failure",
+      "Alert on burn rate: how fast the budget is being used, over a short and a long window",
+      "Pick SLIs users feel: availability, latency, freshness, correctness",
+      "A few SLOs per service, not dozens"
+     ],
+     "trap": "Setting 100% as a target. It forbids change and can't be met."
+    },
+    {
+     "t": "Multi-region failover and disaster recovery",
+     "what": [
+      "Two numbers define recovery. RPO is how much data you can lose, and RTO is how long you can be down. Backups and restore are cheap but slow. Pilot light and warm standby keep a smaller copy ready. Active-active serves from several regions at once and recovers fastest, at the highest cost and with write conflicts to handle.",
+      "Cross-region replication is usually asynchronous, so a failover loses the last few seconds unless you pay for synchronous writes."
+     ],
+     "facts": [
+      "Backup and restore: hours. Warm standby: minutes. Active-active: near zero",
+      "RPO of zero needs synchronous cross-region writes",
+      "Fail over traffic with DNS or global load balancers, data with replica promotion",
+      "Practise failovers on a schedule. An untested plan is a guess"
+     ],
+     "trap": "Calling a system multi-region when its database or auth service lives in one region."
+    },
+    {
+     "t": "Graceful degradation",
+     "what": [
+      "When part of the system fails, keep the important part working. Serve stale cached data, hide recommendations, queue writes for later, or shed low-priority traffic first.",
+      "Decide ahead of time what is core and what is optional, and give operators switches to turn optional features off."
+     ],
+     "facts": [
+      "Feature flags and kill switches turn features off without a deploy",
+      "Load shedding: reject the cheapest-to-lose requests first",
+      "Static fallbacks for pages that normally render dynamically",
+      "Test with fault injection: slow responses, errors, dropped connections"
+     ],
+     "trap": "A recommendations outage taking down checkout because checkout calls it synchronously with no timeout."
+    },
+    {
+     "t": "Canary deployments and rollbacks",
+     "what": [
+      "A canary sends a small share of traffic to the new version, watches its SLIs, and widens step by step: 1%, 5%, 25%, all. If metrics degrade, roll back automatically. Blue-green keeps two full environments and switches all traffic at once, with an instant switch back.",
+      "Feature flags separate deploying code from releasing a feature. Database changes must work with both the old and new code during the rollout."
+     ],
+     "facts": [
+      "Expand, migrate, contract: add the new column, dual write and backfill, switch reads, then drop the old one",
+      "Argo Rollouts and CodeDeploy automate canary analysis",
+      "Roll back the code, never the data",
+      "Keep deploys small and frequent so each one is easy to judge"
+     ],
+     "trap": "A migration that renames a column in one step. The old pods still running during the rollout break immediately."
+    }
+   ],
+   "quiz": [
+    [
+     "An SLO of 99.9% over a month with 10 million requests. How big is the error budget?",
+     "10,000 failed requests, or about 43 minutes of complete outage."
+    ],
+    [
+     "Why is user ID a bad Prometheus label?",
+     "Each value creates a new time series, so millions of users means millions of series and the server falls over. Use logs or traces for per-user detail."
+    ],
+    [
+     "What does an RPO of zero across regions require?",
+     "Synchronous replication to another region, or a consensus database spanning regions, which adds that round trip to every write."
+    ],
+    [
+     "How do you rename a database column safely during a rolling deploy?",
+     "Expand and contract: add the new column, write both, backfill, switch reads, and only drop the old column once no running code uses it."
+    ]
+   ],
+   "ex": {
+    "q": "Write the SLOs and alerts for a checkout API.",
+    "a": [
+     "Availability: 99.95% of checkout requests succeed over 28 days",
+     "Latency: 99% of checkouts finish in under 800 ms",
+     "Correctness: zero orders charged without being created, checked by a reconciliation job",
+     "Page on a fast burn (2% of the budget in 1 hour) and ticket on a slow burn (5% in 6 hours)",
+     "Dashboards: rate, errors and duration per step, plus payment provider latency"
+    ]
+   }
+  }
+ ],
+ "plan": {
+  "verdict": "The order matters: requirements and numbers, then the path a request takes, then storage and scaling, then queues and distributed theory, then patterns and operations. Each step builds on the last. But reading alone won't make you good at this. You get good by designing out loud, getting graded, and fixing what you missed, every day.",
+  "points": [
+   [
+    "Practise from week one",
+    "Most roadmaps save the practice designs for the end. Concepts only stick when you use them, so every day here ends with a timed design on the canvas."
+   ],
+   [
+    "Depth is uneven on purpose",
+    "QUIC, ZooKeeper and Flink deserve a paragraph each. Storage, caching, sharding, queues and idempotency decide most interviews, so they get the most time here. Interviewers push on depth where the design is hard, not evenly."
+   ],
+   [
+    "Two months is right for you",
+    "1.5 to 2 months is realistic for breadth if you already ship backend systems. It is not enough to go deep on everything, so this plan spends depth where you are new and lets you move fast where you have done it for real."
+   ]
+  ],
+  "weeks": [
+   [
+    "1",
+    "1. Fundamentals, 2. Requests",
+    "URL shortener (warm-up), Notification service",
+    "Say estimates out loud in under two minutes"
+   ],
+   [
+    "2",
+    "3. Communication",
+    "WhatsApp",
+    "How a message finds a socket on another server"
+   ],
+   [
+    "3",
+    "4. Storage",
+    "Dropbox",
+    "Cassandra and DynamoDB modelling, which you haven't run in production"
+   ],
+   [
+    "4",
+    "5. Scaling",
+    "Instagram News Feed",
+    "Cache invalidation, hot keys, choosing a shard key"
+   ],
+   [
+    "5",
+    "6. Async",
+    "YouTube",
+    "Stream processing and transcoding pipelines"
+   ],
+   [
+    "6",
+    "7. Distributed",
+    "Google Docs, Uber",
+    "Consistency choices per feature, geospatial indexes"
+   ],
+   [
+    "7",
+    "8. Patterns, 9. Production",
+    "Airbnb, Amazon checkout",
+    "Multi-region, SLOs and preventing double booking"
+   ],
+   [
+    "8",
+    "Review weak spots",
+    "Stripe, then redo your three weakest as timed mocks",
+    "45 minutes each, out loud, in your simulator"
+   ]
+  ],
+  "fast": "Topics you have already built in production. Read those lessons quickly and spend the time turning your own work into crisp examples.",
+  "slow": "Caching and CDNs, wide-column and key-value modelling, search indexes, fan-out for feeds, WebSocket scaling, geospatial indexing, stream processing and multi-region recovery. These come up often, so do the exercises fully.",
+  "roadmap": [
+   [
+    "Introduction, performance vs scalability, latency vs throughput",
+    "1. Fundamentals"
+   ],
+   [
+    "Availability vs consistency, CAP, consistency patterns (weak, eventual, strong)",
+    "7. Distributed"
+   ],
+   [
+    "Availability patterns (fail-over, replication, availability in numbers)",
+    "1. Fundamentals and 5. Scaling"
+   ],
+   [
+    "DNS, CDNs (push and pull), load balancers (layer 4, layer 7, algorithms), load balancer vs reverse proxy",
+    "2. Requests and 5. Scaling"
+   ],
+   [
+    "Communication (HTTP, TCP, UDP, RPC, REST, gRPC, GraphQL)",
+    "2. Requests and 3. Communication"
+   ],
+   [
+    "Application layer, microservices, service discovery",
+    "3. Communication. Service discovery means services find each other by name through a registry or DNS, as Kubernetes Services do"
+   ],
+   [
+    "Databases (SQL vs NoSQL, replication, federation, sharding, denormalisation, SQL tuning, key-value, document, wide-column, graph)",
+    "4. Storage and 5. Scaling. Federation means splitting databases by function, such as users and orders. Graph databases suit relationship queries like friends of friends"
+   ],
+   [
+    "Caching (client, CDN, web server, database, application; cache-aside, write-through, write-behind, refresh-ahead)",
+    "5. Scaling"
+   ],
+   [
+    "Asynchronism (message queues, task queues, back pressure) and background jobs",
+    "6. Async"
+   ],
+   [
+    "Idempotent operations",
+    "8. Patterns"
+   ],
+   [
+    "Performance antipatterns (busy database, chatty I/O, extraneous fetching, no caching, noisy neighbour, retry storm, synchronous I/O)",
+    "5. Scaling, 8. Patterns and 9. Production"
+   ],
+   [
+    "Monitoring (health, availability, performance, security, usage, instrumentation, alerts)",
+    "9. Production"
+   ],
+   [
+    "Cloud design patterns",
+    "8. Patterns covers the common ones. The rest are below"
+   ]
+  ],
+  "cloud": [
+   [
+    "Worth knowing",
+    "Queue-based load levelling and competing consumers (module 6), claim check (put a big payload in S3 and send only its key), priority queue, valet key (a presigned URL), compensating transaction (a saga's undo step), strangler fig (replace a legacy system piece by piece), backends for frontends, materialised view, sidecar (a helper process next to each service, as in a service mesh)"
+   ],
+   [
+    "Skim only",
+    "Ambassador, anti-corruption layer, gatekeeper, geodes, deployment stamps, compute resource consolidation, external configuration store, scheduler agent supervisor, pipes and filters, sequential convoy, federated identity. These come from Azure's architecture catalogue and rarely come up in interviews"
+   ]
+  ]
+ },
+ "framework": {
+  "intro": "Every design below follows the same 45 minutes. Keep to the clock: most failed interviews spend twenty minutes on requirements or never reach a deep dive.",
+  "steps": [
+   [
+    5,
+    "Requirements",
+    "functions, then the 2 or 3 qualities that matter"
+   ],
+   [
+    3,
+    "Estimates",
+    "requests per second, storage, read to write ratio"
+   ],
+   [
+    5,
+    "API and data",
+    "endpoints and core entities"
+   ],
+   [
+    12,
+    "High-level design",
+    "one path per requirement"
+   ],
+   [
+    15,
+    "Deep dives",
+    "the 2 or 3 hard parts"
+   ],
+   [
+    5,
+    "Wrap up",
+    "bottlenecks, failures, next steps"
+   ]
+  ],
+  "sim": "Practise each design in the Practice tab: talk it through, draw it on the canvas, and get graded phase by phase. For Airbnb, Ticketmaster is the closest problem."
+ },
+ "designs": [
+  {
+   "name": "Notification service",
+   "sim": "notifications",
+   "uses": [
+    "Async",
+    "Patterns",
+    "Production"
+   ],
+   "req": [
+    "Send push, email and SMS on behalf of many internal services",
+    "User preferences, quiet hours and unsubscribes",
+    "1 billion notifications a day ≈ 12,000 a second, peaks of 5 times that",
+    "OTP codes must arrive in seconds. Marketing can wait"
+   ],
+   "shape": [
+    "Send API validates, checks preferences and templates",
+    "Separate queues per channel and priority",
+    "Channel workers call APNs, FCM, an email provider and an SMS provider",
+    "A status store records sent, delivered, failed and opened"
+   ],
+   "deep": [
+    "Idempotency per notification ID so retries never double-send",
+    "Per-user rate limits so a bug can't spam someone",
+    "Provider failover and backoff when one provider degrades"
+   ],
+   "trap": "One shared queue, so a ten-million-email campaign delays everyone's login codes."
+  },
+  {
+   "name": "WhatsApp",
+   "sim": "chat",
+   "uses": [
+    "Communication",
+    "Storage",
+    "Distributed"
+   ],
+   "req": [
+    "One-to-one and group chat, delivered and read receipts, offline delivery",
+    "2 billion users, about 100 billion messages a day ≈ 1.2 million a second",
+    "Messages in order per chat, never lost",
+    "Presence (online, last seen)"
+   ],
+   "shape": [
+    "Clients hold a WebSocket to a chat server",
+    "A session service maps each user to their current server",
+    "Messages are stored by chat in Cassandra, sorted by a server-assigned sequence",
+    "Offline users get the message from storage on reconnect, plus a push notification"
+   ],
+   "deep": [
+    "Routing a message from the sender's server to the recipient's server",
+    "Ordering with a per-chat sequence number",
+    "Small groups fan out on write. Very large groups need a different path"
+   ],
+   "trap": "Not explaining how server A reaches a user whose socket is on server B."
+  },
+  {
+   "name": "Instagram News Feed",
+   "sim": "news-feed",
+   "uses": [
+    "Scaling",
+    "Patterns",
+    "Storage"
+   ],
+   "req": [
+    "Post photos, follow people, see a ranked feed",
+    "500 million daily users, 100 million posts a day",
+    "Feed reads about 50,000 a second, so heavily read-dominated",
+    "A feed should load in under 200 ms"
+   ],
+   "shape": [
+    "Clients upload media straight to S3 with a presigned URL, served through a CDN",
+    "Post service writes metadata",
+    "Fan-out workers push post IDs into followers' timeline caches in Redis",
+    "Feed service merges cached IDs with celebrity posts, ranks, and pages with a cursor"
+   ],
+   "deep": [
+    "Hybrid fan-out and where the celebrity threshold sits",
+    "Timeline cache size and rebuilding for inactive users",
+    "Ranking without blowing the latency budget"
+   ],
+   "trap": "Storing full posts in every follower's timeline instead of IDs."
+  },
+  {
+   "name": "Dropbox",
+   "sim": "dropbox",
+   "uses": [
+    "Storage",
+    "Communication",
+    "Async"
+   ],
+   "req": [
+    "Upload, download and sync files across devices, share, keep versions",
+    "Large files up to many GB, resumable",
+    "Only changed parts should upload again",
+    "Changes appear on other devices within seconds"
+   ],
+   "shape": [
+    "The client splits files into chunks (about 4 MB) and hashes each one",
+    "Only new chunks upload, straight to S3 with presigned URLs",
+    "A metadata service in Postgres stores files, versions and their chunk lists",
+    "Devices learn about changes through long polling or a WebSocket"
+   ],
+   "deep": [
+    "Deduplication by chunk hash",
+    "Conflicts when two devices edit offline: keep both as a conflicted copy",
+    "Resumable uploads that survive a dropped connection"
+   ],
+   "trap": "Sending file bytes through your API servers."
+  },
+  {
+   "name": "YouTube",
+   "sim": "youtube",
+   "uses": [
+    "Async",
+    "Scaling",
+    "Storage"
+   ],
+   "req": [
+    "Upload videos, watch them smoothly on any connection",
+    "About 500 hours uploaded every minute",
+    "Views massively outnumber uploads",
+    "Start playing within a couple of seconds"
+   ],
+   "shape": [
+    "Resumable multipart upload to S3",
+    "An upload event starts a transcoding pipeline: split into segments, transcode in parallel to several resolutions",
+    "Output as HLS or DASH segments in S3, served through a CDN",
+    "Metadata in a database. View counts through a stream aggregator"
+   ],
+   "deep": [
+    "Adaptive bitrate: the player switches quality per segment",
+    "Transcoding as a parallel job graph with retries per segment",
+    "Counting views at scale with batching and approximation"
+   ],
+   "trap": "Having your servers stream video bytes. The CDN does that."
+  },
+  {
+   "name": "Google Docs",
+   "sim": "google-docs",
+   "uses": [
+    "Distributed",
+    "Communication",
+    "Patterns"
+   ],
+   "req": [
+    "Many people edit one document at once and see each other's cursors",
+    "No edit is lost, and everyone ends up with the same text",
+    "Works through brief disconnects",
+    "Version history"
+   ],
+   "shape": [
+    "Clients connect over WebSocket to the server that owns the document, chosen by consistent hashing",
+    "Edits are operations, transformed against concurrent ones (OT) or merged with CRDTs",
+    "An append-only operation log plus periodic snapshots",
+    "Presence and cursors sent as lightweight, lossy messages"
+   ],
+   "deep": [
+    "OT versus CRDTs and why a central server makes OT simpler",
+    "Ordering with a server sequence number per document",
+    "Moving a document's owner when a server dies"
+   ],
+   "trap": "Saving the whole document with last write wins."
+  },
+  {
+   "name": "Uber",
+   "sim": "uber",
+   "uses": [
+    "Storage",
+    "Distributed",
+    "Scaling"
+   ],
+   "req": [
+    "Riders request a ride, get matched with a nearby driver, and track it live",
+    "1 million active drivers sending location every 4 seconds ≈ 250,000 updates a second",
+    "A driver must never be matched to two riders",
+    "Match in a few seconds"
+   ],
+   "shape": [
+    "Location service keeps current positions in memory or Redis with a geospatial index (geohash, H3 or a quadtree)",
+    "Matching service finds nearby free drivers and offers the trip with a timeout",
+    "Trip service runs a state machine in Postgres",
+    "Live updates to both apps over WebSocket"
+   ],
+   "deep": [
+    "Geospatial indexing and how big each cell is",
+    "Locking a driver while an offer is pending, with a TTL",
+    "Surge pricing from supply and demand per area"
+   ],
+   "trap": "Writing every location ping into a relational database."
+  },
+  {
+   "name": "Airbnb",
+   "sim": "ticketmaster (closest)",
+   "uses": [
+    "Storage",
+    "Distributed",
+    "Patterns"
+   ],
+   "req": [
+    "Search listings by place, dates and filters",
+    "Book without ever double-booking a night",
+    "Pay the guest's money and pay the host later",
+    "Search is far busier than booking"
+   ],
+   "shape": [
+    "Search in Elasticsearch with geo and filters, fed by change data capture",
+    "Availability stored per listing per night in Postgres",
+    "Booking reserves nights in one transaction, then runs payment as a saga",
+    "Payouts to hosts after check-in"
+   ],
+   "deep": [
+    "Preventing double booking: a unique constraint on (listing, night) or row locks",
+    "Keeping search availability fresh enough",
+    "Holding a reservation while payment runs, and expiring it"
+   ],
+   "trap": "Checking availability, then booking in a separate step without a lock or constraint."
+  },
+  {
+   "name": "Amazon checkout and inventory",
+   "sim": "flash-sale",
+   "uses": [
+    "Distributed",
+    "Patterns",
+    "Async"
+   ],
+   "req": [
+    "Cart, checkout, reserve stock, take payment, create the order",
+    "Never sell stock you don't have",
+    "Flash sales with huge spikes on one item",
+    "Placing an order is safe to retry"
+   ],
+   "shape": [
+    "Cart in DynamoDB or Redis",
+    "Checkout orchestrates a saga: reserve stock, authorise payment, create order, confirm",
+    "Reservations expire if checkout stalls",
+    "Order events go through an outbox to fulfilment, email and analytics"
+   ],
+   "deep": [
+    "Stock as a conditional decrement, split into sub-counters for hot items",
+    "An admission queue in front of a flash sale",
+    "Keeping order and payment consistent when a step times out"
+   ],
+   "trap": "Reading the stock count, then writing it back. Two buyers get the last item."
+  },
+  {
+   "name": "Stripe",
+   "sim": "payments-ledger",
+   "uses": [
+    "Patterns",
+    "Distributed",
+    "Communication",
+    "Production"
+   ],
+   "req": [
+    "Merchants charge cards, refund and get paid out",
+    "Every request is safe to retry",
+    "Money is never created or lost",
+    "Merchants hear about every event"
+   ],
+   "shape": [
+    "API with idempotency keys on every write",
+    "A payment state machine with adapters per card network or processor",
+    "A double-entry ledger that is append-only",
+    "Webhooks from an outbox, plus reconciliation against processor settlement files"
+   ],
+   "deep": [
+    "A processor call that times out: mark it unknown and check by idempotency key, never assume it failed",
+    "Double-entry invariants that a job checks continuously",
+    "Webhook delivery that isolates slow merchants"
+   ],
+   "trap": "Treating a timeout as a failure and charging again."
+  }
+ ]
+}

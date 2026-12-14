@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { fmtNum, judge, makeDrill, parseNum, type EstimateQuestion, type Verdict } from "../../../src/drills/estimate";
 import { cardsFrom, dueCards, review, today, type Card, type CardState, type Rating } from "../../../src/drills/cards";
-import { api, type Check } from "../api";
+import { api, HOSTED, type Check } from "../api";
 import { PROBLEMS } from "../problems";
 import { BANK } from "../bank";
 import { useListen } from "../listen";
@@ -149,15 +149,15 @@ function CardDrill() {
         <span className="muted">{queue.length} left · {mastered}/{ALL_CARDS.length} mastered</span>
       </div>
       <h2 className="drill-q">“{card.question}”</h2>
-      <textarea className="drill-answer" rows={5} value={answer} onChange={(e) => setAnswer(e.target.value)} placeholder="Answer as you would out loud: type it, or use the mic." disabled={revealed} />
+      <textarea className="drill-answer" rows={5} value={answer} onChange={(e) => setAnswer(e.target.value)} placeholder={HOSTED ? "Answer as you would out loud, then reveal and rate yourself." : "Answer as you would out loud: type it, or use the mic."} disabled={revealed} />
       <div className="row">
-        {listen.state === "off" ? (
+        {HOSTED ? null : listen.state === "off" ? (
           <button onClick={() => void listen.start()} disabled={revealed}>Answer by voice</button>
         ) : (
           <button onClick={listen.stop}>{listen.state === "on" ? (listen.speaking.me ? "Hearing you… stop" : "Listening… stop") : "Starting mic…"}</button>
         )}
-        {!revealed && <button className="primary" onClick={runCheck} disabled={!answer.trim() || checking}>{checking ? "Checking…" : "Check with Sonnet"}</button>}
-        {!revealed && <button onClick={() => { setRevealed(true); listen.stop(); }}>Reveal answer</button>}
+        {!revealed && !HOSTED && <button className="primary" onClick={runCheck} disabled={!answer.trim() || checking}>{checking ? "Checking…" : "Check with Sonnet"}</button>}
+        {!revealed && <button className={HOSTED ? "primary" : ""} onClick={() => { setRevealed(true); listen.stop(); }}>Reveal answer</button>}
       </div>
       {(error || listen.error) && <p className="notice">{error ?? listen.error}</p>}
 

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { packFrame } from "./audio/pcm";
 import { startCapture, type Capture } from "./audio/capture";
+import { HOSTED } from "./api";
 
 export type Who = "me" | "them";
 export interface Heard {
@@ -35,6 +36,7 @@ export function useListen(onLine: (h: Heard) => void) {
 
   const start = useCallback(async () => {
     setError(null);
+    if (HOSTED) return setError("Voice answers need the app running on your own machine, since speech is transcribed locally. Type instead.");
     setState("starting");
     try {
       const sock = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/api/listen`);

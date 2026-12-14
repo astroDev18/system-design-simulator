@@ -4,7 +4,7 @@ import { PHASES, PHASE_MINUTES, PHASE_TITLES, referenceDesign, type Phase, type 
 import type { Design } from "../../../src/sim/model";
 import { simulate } from "../../../src/sim/simulate";
 import { coverage, coverageLine } from "../../../src/grade/coverage";
-import { api, type Grade, type TranscriptLine } from "../api";
+import { api, HOSTED, REPO, type Grade, type TranscriptLine } from "../api";
 import { DesignEditor } from "../canvas/DesignEditor";
 import { DesignCanvas } from "../canvas/DesignCanvas";
 import { PROBLEMS } from "../problems";
@@ -47,7 +47,7 @@ export function PracticePage({ problemId: initial, onTutor }: Props) {
   useEffect(() => { if (initial) setProblemId(initial); }, [initial]);
 
   if (review) return <ReviewScreen attempt={review} problem={problem} onAgain={() => { setReview(null); }} onTutor={() => onTutor(problem.id)} />;
-  if (round) return <Round key={problem.id} problem={problem} {...round} onDone={(a) => { setRound(null); setReview(a); }} onQuit={() => setRound(null)} />;
+  if (round) return <Round key={problem.id} problem={problem} {...round} onDone={(a) => { setRound(null); setReview(a); }} onQuit={() => setRound(null)} onTutor={() => onTutor(problem.id)} />;
   return (
     <div className="tutor">
       <ProblemList selected={problem.id} onSelect={setProblemId} />
@@ -75,13 +75,14 @@ function StartScreen({ problem, onStart, onReview }: { problem: Problem; onStart
           <li>At the end Sonnet grades each phase from what you said and drew, then you can compare with the reference design.</li>
         </ul>
         <div className="start-opts">
-          <label className="toggle"><input type="checkbox" checked={auto} onChange={(e) => setAuto(e.target.checked)} /> Interviewer responds when you pause ({PAUSE_S}s)</label>
+          {!HOSTED && <label className="toggle"><input type="checkbox" checked={auto} onChange={(e) => setAuto(e.target.checked)} /> Interviewer responds when you pause ({PAUSE_S}s)</label>}
           <label className="toggle"><input type="checkbox" checked={sim} onChange={(e) => setSim(e.target.checked)} /> Show live simulator load while drawing</label>
         </div>
-        {claude === false && <p className="notice">Claude isn't reachable, so the interviewer and grading won't work. Add ANTHROPIC_API_KEY to .env (or run `ant auth login`) and restart.</p>}
+        {HOSTED && <p className="notice">This is the hosted copy, so the AI interviewer and grading are off. You can still run the timed round, talk it through and draw, then end the round to walk through the reference answer step by step. For the interviewer and grading, <a href={REPO} target="_blank" rel="noreferrer">run it on your own machine</a> with a Claude key.</p>}
+        {claude === false && !HOSTED && <p className="notice">Claude isn't reachable, so the interviewer and grading won't work. Add ANTHROPIC_API_KEY to .env (or run `ant auth login`) and restart.</p>}
         <div className="start-actions">
-          <button className="primary big" onClick={() => onStart({ voice: true, auto, sim })}>Start round with mic</button>
-          <button onClick={() => onStart({ voice: false, auto: false, sim })}>Start, typing only</button>
+          {!HOSTED && <button className="primary big" onClick={() => onStart({ voice: true, auto, sim })}>Start round with mic</button>}
+          <button className={HOSTED ? "primary big" : ""} onClick={() => onStart({ voice: false, auto: false, sim })}>Start, typing only</button>
         </div>
       </div>
       {past.length > 0 && (
@@ -100,7 +101,7 @@ function StartScreen({ problem, onStart, onReview }: { problem: Problem; onStart
   );
 }
 
-function Round({ problem, voice, auto: autoInitial, sim, onDone, onQuit }: { problem: Problem; voice: boolean; auto: boolean; sim: boolean; onDone: (a: Attempt) => void; onQuit: () => void }) {
+function Round({ problem, voice, auto: autoInitial, sim, onDone, onQuit, onTutor }: { problem: Problem; voice: boolean; auto: boolean; sim: boolean; onDone: (a: Attempt) => void; onQuit: () => void; onTutor: () => void }) {
   const [design, setDesign] = useState<Design>({ nodes: [], edges: [] });
   const [lines, setLines] = useState<TranscriptLine[]>([]);
   const [phase, setPhase] = useState<Phase>("requirements");
@@ -172,7 +173,7 @@ function Round({ problem, voice, auto: autoInitial, sim, onDone, onQuit }: { pro
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) { e.preventDefault(); void askInterviewer(); }
+      if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && !HOSTED) { e.preventDefault(); void askInterviewer(); }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
@@ -181,6 +182,8 @@ function Round({ problem, voice, auto: autoInitial, sim, onDone, onQuit }: { pro
   const finish = async () => {
     speech.stop();
     listen.stop();
+    // Hosted copy: no grading, so the round ends on the reference walkthrough.
+    if (HOSTED) return onTutor();
     setGrading(true);
     setError(null);
     try {
@@ -226,13 +229,13 @@ function Round({ problem, voice, auto: autoInitial, sim, onDone, onQuit }: { pro
         </span>
         <span className="spacer" />
         <button className="ghost" onClick={onQuit} disabled={grading}>Quit</button>
-        <button className="primary" onClick={finish} disabled={grading}>{grading ? "Grading…" : "End & grade"}</button>
+        <button className="primary" onClick={finish} disabled={grading}>{grading ? "Grading…" : HOSTED ? "End & see the reference" : "End & grade"}</button>
       </div>
       <div className="round-body">
         <section className="convo" aria-label="Conversation">
           <div className="convo-status">
             {voice ? <MicStatus state={listen.state} speaking={listen.speaking.me} error={listen.error} onRetry={() => void listen.start()} /> : <span className="muted">Typing only</span>}
-            <label className="toggle small"><input type="checkbox" checked={auto} onChange={(e) => setAuto(e.target.checked)} /> Auto interviewer</label>
+            {!HOSTED && <label className="toggle small"><input type="checkbox" checked={auto} onChange={(e) => setAuto(e.target.checked)} /> Auto interviewer</label>}
           </div>
           <div className="convo-lines" ref={scroller}>
             {lines.map((l, i) => (
@@ -248,7 +251,7 @@ function Round({ problem, voice, auto: autoInitial, sim, onDone, onQuit }: { pro
           <form className="convo-input" onSubmit={(e) => { e.preventDefault(); if (draft.trim()) { add("me", draft.trim()); setDraft(""); } }}>
             <textarea value={draft} onChange={(e) => setDraft(e.target.value)} placeholder={voice ? "Or type a line…" : "Type what you'd say…"} rows={2}
               onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey && !e.metaKey && !e.ctrlKey) { e.preventDefault(); e.currentTarget.form?.requestSubmit(); } }} />
-            <button type="button" onClick={() => void askInterviewer()} disabled={asking} title="⌘↵">{asking ? "Thinking…" : "Interviewer, go"}</button>
+            {!HOSTED && <button type="button" onClick={() => void askInterviewer()} disabled={asking} title="⌘↵">{asking ? "Thinking…" : "Interviewer, go"}</button>}
           </form>
         </section>
         <DesignEditor

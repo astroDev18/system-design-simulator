@@ -12,7 +12,7 @@ export async function startCapture(o: { onFrame: (channel: 0, pcm: Int16Array) =
 
   // The browser resamples every source to the context rate: 16 kHz is what the server wants.
   const ctx = new AudioContext({ sampleRate: 16000 });
-  await ctx.audioWorklet.addModule("/pcm-worklet.js");
+  await ctx.audioWorklet.addModule(`${import.meta.env.BASE_URL}pcm-worklet.js`);
   const src = ctx.createMediaStreamSource(micStream);
   const node = new AudioWorkletNode(ctx, "pcm-worklet");
   node.port.onmessage = (e: MessageEvent<Float32Array>) => o.onFrame(0, floatToInt16(e.data));

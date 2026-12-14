@@ -1,3 +1,4 @@
+import { HOSTED } from "../api";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ShapeIcon } from "../canvas/BlockShape";
 import { ReactFlowProvider } from "@xyflow/react";
@@ -127,8 +128,8 @@ function Start({ problem, onStart, onOpen }: { problem: Problem; onStart: (o: Op
           <label className="toggle"><input type="checkbox" checked={handsFree} onChange={(e) => setHandsFree(e.target.checked)} /> <span><strong>Hands-free walkthrough.</strong> It asks, you answer out loud, and when you go quiet for {QUIET_S}s it reads the strong answer, builds the board, and moves on by itself. Without a mic it gives you {THINK_S}s to think instead.</span></label>
         </div>
         <div className="start-actions">
-          <button className="primary big" onClick={() => start(true)}>Start with mic</button>
-          <button onClick={() => start(false)}>{handsFree ? "Start, no mic (listen along)" : "Start, typing only"}</button>
+          {!HOSTED && <button className="primary big" onClick={() => start(true)}>Start with mic</button>}
+          <button className={HOSTED ? "primary big" : ""} onClick={() => start(false)}>{handsFree ? "Start, no mic (listen along)" : "Start, typing only"}</button>
         </div>
       </div>
       {past.length > 0 && (
